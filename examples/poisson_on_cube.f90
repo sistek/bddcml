@@ -102,7 +102,7 @@ program poisson_on_cube
       integer,parameter :: use_arithmetic_constraints = 1
 
 ! use adaptive constraints on faces?
-      integer,parameter :: use_adaptive_constraints = 0
+      integer,parameter :: use_adaptive_constraints = 1
 
 ! use user constraints? - not used in this example
       integer,parameter :: use_user_constraints = 0

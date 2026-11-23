@@ -2934,7 +2934,7 @@ subroutine levels_prepare_standard_level(parallel_division,&
             call warning(routine_name,'number of found pairs different from number of faces')
          end if
 
-         call adaptivity_init(comm_all,pairs,lpairs1,lpairs2, npair)
+         call adaptivity_init(comm_all,ilevel,nlevels, pairs,lpairs1,lpairs2, npair)
          deallocate(pairs)
 
          lpair2proc = nproc + 1

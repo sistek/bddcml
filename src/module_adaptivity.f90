@@ -35,6 +35,8 @@ real(kr),parameter,private :: numerical_zero = 1.e-12_kr
 real(kr),parameter,private :: threshold_eigval_default = 5._kr
 !real(kr),parameter,private :: threshold_eigval_default = 1.5_kr ! old adaptivity
 logical,parameter,private  :: read_threshold_from_file = .false.
+! weight on the first level - the adaptive threshold is a product of the omegas on each level
+integer :: weight_on_the_first_level = 5
 ! LOBPCG related variables
 ! maximal number of LOBPCG iterations
 integer,parameter,private ::  lobpcg_maxit = 1
@@ -184,7 +186,7 @@ real(kr),allocatable :: comm_xaux2(:)
 contains
 
 !************************************************************
-subroutine adaptivity_init(comm,pairs,lpairs1,lpairs2, npair)
+subroutine adaptivity_init(comm,ilevel,nlevels,pairs,lpairs1,lpairs2, npair)
 !************************************************************
 ! Subroutine for initialization of adaptive search of constraints
       use module_utils
@@ -194,6 +196,10 @@ subroutine adaptivity_init(comm,pairs,lpairs1,lpairs2, npair)
 
 ! communicator
       integer,intent(in) :: comm
+! the level I am on
+      integer,intent(in) :: ilevel
+! number of levels
+      integer,intent(in) :: nlevels
 ! pairs of subdomains
       integer,intent(in) :: lpairs1
       integer,intent(in) :: lpairs2
@@ -210,6 +216,8 @@ subroutine adaptivity_init(comm,pairs,lpairs1,lpairs2, npair)
       integer :: ipair, j
       integer :: idthresh
       real(kr) :: threshold_file
+      real(kr) :: threshold_eigval_ml
+      real(kr) :: weight
 
       ! orient in the communicator
       call MPI_COMM_RANK(comm,myid,ierr)
@@ -245,14 +253,25 @@ subroutine adaptivity_init(comm,pairs,lpairs1,lpairs2, npair)
          call MPI_BCAST(threshold_file,1, MPI_DOUBLE_PRECISION, 0, comm, ierr)
 !*****************************************************************MPI
          ! set the threshold
-         threshold_eigval = threshold_file
+         threshold_eigval_ml = threshold_file
       else
-         threshold_eigval = threshold_eigval_default
+         threshold_eigval_ml = threshold_eigval_default
       end if
+
+      ! unit threshold which will be powered to the number of levels
+      if (ilevel == 1) then
+         weight = weight_on_the_first_level
+      else 
+         weight = 1.
+      end if
+
+      threshold_eigval = threshold_eigval_ml ** (weight/(weight_on_the_first_level+nlevels-2))
 
       if (myid.eq.0) then
          call info( routine_name, 'ADAPTIVITY SETUP=====================' )
+         call info( routine_name, 'on level: ', ilevel )
          call info( routine_name, 'threshold for selection: ', threshold_eigval )
+         call info( routine_name, 'from multilevel threshold: ', threshold_eigval_ml )
          call info( routine_name, 'max LOBPCG iterations: ',  lobpcg_maxit )
          call info( routine_name, 'LOBPCG relative tolerance: ',  lobpcg_rel_tol )
          call info( routine_name, 'max number of computed eigenvectors: ', neigvecx )
