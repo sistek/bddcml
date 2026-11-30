@@ -752,9 +752,8 @@ end subroutine
 !***********************************************************************
 subroutine bddcml_change_subdomain_data(isub, &
                                         ifix,lifix, fixv,lfixv, &
-                                        rhs,lrhs, is_rhs_complete_int, &
-                                        sol,lsol, &
-                                        nrhs)
+                                        rhs,lrhs, nrhs, is_rhs_complete_int, &
+                                        sol,lsol)
 !***********************************************************************
 ! Subroutine for loading global data as zero level
 ! RHS/SOL/FIXV may carry NRHS stacked blocks - see BDDCML_UPLOAD_SUBDOMAIN_DATA.
@@ -777,6 +776,8 @@ subroutine bddcml_change_subdomain_data(isub, &
       ! LOCAL Right-Hand Side (where nodes of subdomains coincide, values are repeated)
       integer, intent(in):: lrhs
       real(kr), intent(in):: rhs(lrhs)
+      ! number of right-hand sides stacked in RHS/SOL/FIXV
+      integer, intent(in):: nrhs
 
       ! LOCAL initial SOLution - initial approximation for iterative method
       integer, intent(in):: lsol
@@ -787,9 +788,6 @@ subroutine bddcml_change_subdomain_data(isub, &
                                                   !  1 = yes, e.g. if it was created as a restriction of
                                                   !      the global RHS array and so entries on interface are
                                                   !      contained in several subdomains - weights will be applied
-
-      ! number of right-hand sides stacked in RHS/SOL/FIXV (default 1)
-      integer, intent(in), optional :: nrhs
 
       ! local vars
       logical :: is_rhs_complete

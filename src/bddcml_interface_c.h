@@ -18,7 +18,7 @@ void bddcml_upload_subdomain_data_c( int *nelem, int *nnod, int *ndof, int *ndim
                                      int *isngn, int *lisngn, int *isvgvn, int *lisvgvn, int *isegn, int *lisegn, 
                                      double *xyz, int *lxyz1, int *lxyz2, 
                                      int *ifix, int *lifix, double *fixv, int *lfixv, 
-                                     double *rhs, int *lrhs, int *is_rhs_complete, 
+                                     double *rhs, int *lrhs, int *nrhs, int *is_rhs_complete, 
                                      double *sol, int *lsol, 
                                      int *matrixtype, int *i_sparse, int *j_sparse, double *a_sparse, int *la, int *is_assembled_int,
                                      double *user_constraints, int *luser_constraints1, int *luser_constraints2,
@@ -38,7 +38,7 @@ void bddcml_solve_c( int *comm_all, int *method, double *tol, int *maxit, int *n
                      int *recycling_int, int *max_number_of_stored_vectors,
                      int *num_iter, int *converged_reason, double *condition_number);
 
-void bddcml_download_local_solution_c( int *isub, double *sols, int *lsols );
+void bddcml_download_local_solution_c( int *isub, double *sols, int *lsols, int *nrhs );
 
 void bddcml_download_global_solution_c( double *sol, int *lsol );
 
@@ -50,7 +50,7 @@ void bddcml_change_global_data_c( int *ifix, int *lifix, double *fixv, int *lfix
 
 void bddcml_change_subdomain_data_c( int *isub, 
                                      int *ifix, int *lifix, double *fixv, int *lfixv, 
-                                     double *rhs, int *lrhs, int *is_rhs_complete, 
+                                     double *rhs, int *lrhs, int *nrhs, int *is_rhs_complete, 
                                      double *sol, int *lsol );
 
 void bddcml_setup_new_data_c( );

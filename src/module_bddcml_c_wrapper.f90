@@ -529,7 +529,7 @@ subroutine bddcml_change_subdomain_data_c(isub, &
                                                   !      contained in several subdomains - weights will be applied
       call bddcml_change_subdomain_data(isub, &
                                         ifix,lifix, fixv,lfixv, &
-                                        rhs,lrhs, is_rhs_complete_int, &
+                                        rhs,lrhs, 1, is_rhs_complete_int, &
                                         sol,lsol)
 end subroutine
 
