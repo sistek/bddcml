@@ -85,23 +85,30 @@ module module_krylov_types_def
 
 
 ! type for storing data for recycling of Krylov subspaces
+! V/W/P_BUFFER/AP_BUFFER carry an explicit trailing NRHS dimension so each
+! right-hand side keeps its own, fully independent recycling basis (no
+! cross-column sharing of the deflation subspace).
       type krylov_recycling_data_type
          integer ::             lv1
          integer ::             lv2
-         real(kr),allocatable :: v(:,:)   ! array of all search directions p on interface
+         integer ::             lv3
+         real(kr),allocatable :: v(:,:,:)   ! array of all search directions p on interface, per RHS
          integer(8) :: dv                 ! GPU copy stored as a pointer
          logical :: is_dv_prepared = .false.
          integer ::             lw1
          integer ::             lw2
-         real(kr),allocatable :: w(:,:)   ! array of all A*p at interface
+         integer ::             lw3
+         real(kr),allocatable :: w(:,:,:)   ! array of all A*p at interface, per RHS
          integer(8) :: dw                 ! GPU copy stored as a pointer
          logical :: is_dw_prepared = .false.
          integer ::             lp_buffer1
          integer ::             lp_buffer2
-         real(kr),allocatable :: p_buffer(:,:)   ! array of search directions p on interface at one solve 
+         integer ::             lp_buffer3
+         real(kr),allocatable :: p_buffer(:,:,:)   ! array of search directions p on interface at one solve, per RHS
          integer ::             lap_buffer1
          integer ::             lap_buffer2
-         real(kr),allocatable :: ap_buffer(:,:)   ! array of all A*p on interface at one solve 
+         integer ::             lap_buffer3
+         real(kr),allocatable :: ap_buffer(:,:,:)   ! array of all A*p on interface at one solve, per RHS
       end type krylov_recycling_data_type
 
 end module

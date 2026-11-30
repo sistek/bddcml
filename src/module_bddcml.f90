@@ -189,7 +189,7 @@ subroutine bddcml_upload_subdomain_data(nelem, nnod, ndof, ndim, meshdim, &
                                         isngn,lisngn, isvgvn,lisvgvn, isegn,lisegn, &
                                         xyz,lxyz1,lxyz2, &
                                         ifix,lifix, fixv,lfixv, &
-                                        rhs,lrhs, is_rhs_complete_int, &
+                                        rhs,lrhs, nrhs, is_rhs_complete_int, &
                                         sol,lsol, &
                                         matrixtype, i_sparse, j_sparse, a_sparse, la, is_assembled_int,&
                                         user_constraints,luser_constraints1,luser_constraints2,&
@@ -198,6 +198,11 @@ subroutine bddcml_upload_subdomain_data(nelem, nnod, ndof, ndim, meshdim, &
                                         find_components_int, use_dual_mesh_graph_int, neighbouring)
 !**************************************************************************************
 ! Subroutine for loading global data as zero level
+! If NRHS is greater than 1, RHS, SOL, and FIXV each carry NRHS
+! stacked blocks of length LRHS/NRHS, LSOL/NRHS, LFIXV/NRHS respectively -
+! block K occupies indices (K-1)*ndofs+1 : K*ndofs (the same flattened
+! convention used throughout the solver for multiple right-hand sides).
+! IFIX is unaffected - which DOFs are fixed is shared by every right-hand side.
       use module_levels
       use module_utils
       implicit none
@@ -265,6 +270,8 @@ subroutine bddcml_upload_subdomain_data(nelem, nnod, ndof, ndim, meshdim, &
       ! LOCAL Right-Hand Side (where nodes of subdomains coincide, values are repeated)
       integer, intent(in):: lrhs
       real(kr), intent(in):: rhs(lrhs)
+      ! number of right-hand sides stacked in RHS/SOL/FIXV
+      integer, intent(in):: nrhs
 
       ! LOCAL initial SOLution - initial approximation for iterative method
       integer, intent(in):: lsol
@@ -324,8 +331,7 @@ subroutine bddcml_upload_subdomain_data(nelem, nnod, ndof, ndim, meshdim, &
       ! How many nodes need to be shared by two elements to declare a graph edge between them? 
       ! Accessed only if find_components_int = 1 and use_dual_mesh_graph_int = 1. A graph edge is introduced between two elements if
       ! they share number of nodes >= neighbouring. Should be the same for all subdomains.
-      integer, intent(in)::  neighbouring         
-
+      integer, intent(in)::  neighbouring
 
       ! local vars
       logical :: is_assembled
@@ -351,7 +357,8 @@ subroutine bddcml_upload_subdomain_data(nelem, nnod, ndof, ndim, meshdim, &
                                         user_constraints,luser_constraints1,luser_constraints2, &
                                         element_data,lelement_data1,lelement_data2, &
                                         dof_data,ldof_data, &
-                                        find_components, use_dual_mesh_graph, neighbouring)
+                                        find_components, use_dual_mesh_graph, neighbouring, &
+                                        nrhs)
 
 end subroutine
 
@@ -458,9 +465,15 @@ end subroutine
 !******************************************************************
 subroutine bddcml_solve(comm_all,method,tol,maxit,ndecrmax, &
                         recycling_int, max_number_of_stored_vectors, &
-                        num_iter,converged_reason,condition_number)
+                        num_iter,converged_reason,condition_number, &
+                        condition_number_all)
 !******************************************************************
 ! solution of problem by a Krylov subspace iterative method
+! If multiple right-hand sides were uploaded (NRHS>1, see
+! BDDCML_UPLOAD_SUBDOMAIN_DATA), CONDITION_NUMBER reports the worst
+! (maximum) condition number over all of them; CONDITION_NUMBER_ALL, if
+! present, must be sized NRHS and receives the full per-RHS breakdown
+! (PCG method only - other Krylov methods do not estimate it).
       use module_levels
       use module_krylov
       use module_utils
@@ -511,6 +524,10 @@ subroutine bddcml_solve(comm_all,method,tol,maxit,ndecrmax, &
       ! estimated condition number ( for PCG only )
       real(kr),intent(out) :: condition_number
 
+      ! estimated condition number for each right-hand side independently
+      ! (PCG only; optional, sized NRHS when present)
+      real(kr),intent(out),optional :: condition_number_all(:)
+
       ! local variables
       ! ######################################
       ! default values of krylov parameters
@@ -557,20 +574,22 @@ subroutine bddcml_solve(comm_all,method,tol,maxit,ndecrmax, &
 
       select case(krylov_method)
       case (0)
-         ! use PCG 
+         ! use PCG
          call krylov_bddcpcg(comm_all,krylov_tol,krylov_maxit,krylov_ndecrmax, &
                              krylov_recycling, krylov_max_number_of_stored_vectors, &
-                             num_iter, converged_reason, condition_number)
+                             num_iter, converged_reason, condition_number, condition_number_all)
       case (1)
-         ! use BICGSTAB 
+         ! use BICGSTAB
          call krylov_bddcbicgstab(comm_all,krylov_tol,krylov_maxit,krylov_ndecrmax, &
                                   num_iter, converged_reason)
          condition_number = -1._kr ! condition number is not computed for BICGSTAB
+         if (present(condition_number_all)) condition_number_all = -1._kr
       case (2)
          ! use steepest descent iteration
          call krylov_bddcsteepestdescent(comm_all,krylov_tol,krylov_maxit,krylov_ndecrmax, &
                                          num_iter, converged_reason)
          condition_number = -1._kr ! condition number is not computed for steepest descent
+         if (present(condition_number_all)) condition_number_all = -1._kr
       case (3)
          ! use Chebyshev iteration
          eigmin_bound = 1._kr
@@ -581,6 +600,7 @@ subroutine bddcml_solve(comm_all,method,tol,maxit,ndecrmax, &
                                    eigmin_bound, eigmax_bound, &
                                    num_iter, converged_reason)
          condition_number = -1._kr ! condition number is not computed for Chebyshev iteration
+         if (present(condition_number_all)) condition_number_all = -1._kr
       case (4)
          ! hybrid PCG, later deflated Chebyshev iteration
          ! use PCG until the Ritz values converge
@@ -591,7 +611,7 @@ subroutine bddcml_solve(comm_all,method,tol,maxit,ndecrmax, &
             end if
             call krylov_bddcpcg(comm_all,krylov_tol,krylov_maxit,krylov_ndecrmax, &
                                 krylov_recycling, krylov_max_number_of_stored_vectors, &
-                                num_iter, converged_reason, condition_number)
+                                num_iter, converged_reason, condition_number, condition_number_all)
          else
             if (myid == 0) then
                call info(routine_name, "Within the hybrid CG/Chebyshev method, calling Chebyshev.")
@@ -605,12 +625,14 @@ subroutine bddcml_solve(comm_all,method,tol,maxit,ndecrmax, &
                                       eigmin_bound, eigmax_bound, &
                                       num_iter, converged_reason)
             condition_number = -1._kr ! condition number is not computed for Chebyshev iteration
+            if (present(condition_number_all)) condition_number_all = -1._kr
          end if
       case (5)
          ! use direct solve from the levels module
          call levels_jds_solve
          num_iter = 0
          condition_number = -1._kr ! condition number is not computed for steepest descent
+         if (present(condition_number_all)) condition_number_all = -1._kr
          converged_reason = 0
       case default
          call error(routine_name,'unknown iterative method',krylov_method)
@@ -619,10 +641,12 @@ subroutine bddcml_solve(comm_all,method,tol,maxit,ndecrmax, &
 end subroutine
 
 !**********************************************************
-subroutine bddcml_download_local_solution(isub, sols,lsols)
+subroutine bddcml_download_local_solution(isub, sols,lsols, nrhs)
 !**********************************************************
 ! Subroutine for getting local solution,
 ! i.e. restriction of solution vector to subdomain (no weights are applied)
+! SOLS may carry NRHS stacked blocks of length LSOLS/NRHS - see
+! BDDCML_UPLOAD_SUBDOMAIN_DATA for the flattened multi-RHS convention.
       use module_levels
       use module_utils
       implicit none
@@ -630,18 +654,22 @@ subroutine bddcml_download_local_solution(isub, sols,lsols)
       ! GLOBAL index of subdomain
       integer, intent(in)::  isub
 
-      ! LOCAL solution 
+      ! LOCAL solution
       integer, intent(in)::  lsols
       real(kr), intent(out):: sols(lsols)
 
-      call levels_dd_download_solution(isub, sols,lsols)
+      ! number of right-hand sides stacked in SOLS (default 1)
+      integer, intent(in), optional :: nrhs
+
+      call levels_dd_download_solution(isub, sols,lsols, nrhs)
 
 end subroutine
 
 !****************************************************
-subroutine bddcml_download_global_solution(sol, lsol)
+subroutine bddcml_download_global_solution(sol, lsol, nrhs)
 !****************************************************
 ! Subroutine for getting global solution at root process
+! SOL may carry NRHS stacked blocks of length LSOL/NRHS.
       use module_levels
       use module_utils
       implicit none
@@ -650,7 +678,10 @@ subroutine bddcml_download_global_solution(sol, lsol)
       integer, intent(in)::  lsol
       real(kr), intent(out):: sol(lsol)
 
-      call levels_get_global_solution(sol,lsol)
+      ! number of right-hand sides stacked in SOL (default 1)
+      integer, intent(in), optional :: nrhs
+
+      call levels_get_global_solution(sol,lsol, nrhs)
 
 end subroutine
 
@@ -722,9 +753,11 @@ end subroutine
 subroutine bddcml_change_subdomain_data(isub, &
                                         ifix,lifix, fixv,lfixv, &
                                         rhs,lrhs, is_rhs_complete_int, &
-                                        sol,lsol)
+                                        sol,lsol, &
+                                        nrhs)
 !***********************************************************************
 ! Subroutine for loading global data as zero level
+! RHS/SOL/FIXV may carry NRHS stacked blocks - see BDDCML_UPLOAD_SUBDOMAIN_DATA.
       use module_levels
       use module_utils
       implicit none
@@ -755,6 +788,9 @@ subroutine bddcml_change_subdomain_data(isub, &
                                                   !      the global RHS array and so entries on interface are
                                                   !      contained in several subdomains - weights will be applied
 
+      ! number of right-hand sides stacked in RHS/SOL/FIXV (default 1)
+      integer, intent(in), optional :: nrhs
+
       ! local vars
       logical :: is_rhs_complete
 
@@ -764,7 +800,8 @@ subroutine bddcml_change_subdomain_data(isub, &
       call levels_change_subdomain_data(isub, &
                                         ifix,lifix, fixv,lfixv, &
                                         rhs,lrhs, is_rhs_complete, &
-                                        sol,lsol)
+                                        sol,lsol, &
+                                        nrhs)
 end subroutine
 
 !*******************************

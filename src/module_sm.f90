@@ -480,6 +480,17 @@ subroutine sm_apply_bc(matrixtype,ifix,lifix,fixv,lfixv,nnz,i_sparse,j_sparse,a_
       integer ::            lis_diag_fixed
       logical,allocatable :: is_diag_fixed(:)
       integer :: ifixed
+      ! BC may carry NRHS stacked blocks (one per right-hand side); FIXV may
+      ! likewise carry NRHS blocks, or be a single block shared by all of
+      ! them - detected from the LBC/LIFIX and LFIXV/LIFIX ratios. Matrix
+      ! mutation below (zeroing/diagonal) depends only on IFIX (shared) and
+      ! runs once; only the computation of BC's contributions is per-column.
+      integer :: nrhs_use, nfixv, icol, offbc, offfixv
+
+      nrhs_use = 1
+      if (lifix.gt.0) nrhs_use = lbc / lifix
+      nfixv = 1
+      if (lifix.gt.0) nfixv = lfixv / lifix
 
 ! Zero BC
       if (lbc.gt.0) then
@@ -520,27 +531,35 @@ subroutine sm_apply_bc(matrixtype,ifix,lifix,fixv,lfixv,nnz,i_sparse,j_sparse,a_
             if (matrixtype.ne.0) then
                ! fixed row
                if (ifix(indi).ne.0) then
-                  fixval = fixv(indi)
-                  aval   = a_sparse(ia)
-                  if (fixval.ne.0.0_kr.and.aval.ne.0.0_kr) then
-                     value = aval*fixval
-                     if (ifix(indj).eq.0) then
-                        bc(indj) = bc(indj) - value
+                  aval = a_sparse(ia)
+                  do icol = 1,nrhs_use
+                     offbc = (icol-1)*lifix
+                     offfixv = (min(icol,nfixv)-1)*lifix
+                     fixval = fixv(offfixv+indi)
+                     if (fixval.ne.0.0_kr.and.aval.ne.0.0_kr) then
+                        value = aval*fixval
+                        if (ifix(indj).eq.0) then
+                           bc(offbc+indj) = bc(offbc+indj) - value
+                        end if
                      end if
-                  end if
+                  end do
                end if
             end if
 
             ! fixed column
             if (ifix(indj).ne.0) then
-               fixval = fixv(indj)
-               aval   = a_sparse(ia)
-               if (fixval.ne.0.0_kr.and.aval.ne.0.0_kr) then
-                  value = aval*fixval
-                  if (ifix(indi).eq.0) then
-                     bc(indi) = bc(indi) - value
+               aval = a_sparse(ia)
+               do icol = 1,nrhs_use
+                  offbc = (icol-1)*lifix
+                  offfixv = (min(icol,nfixv)-1)*lifix
+                  fixval = fixv(offfixv+indj)
+                  if (fixval.ne.0.0_kr.and.aval.ne.0.0_kr) then
+                     value = aval*fixval
+                     if (ifix(indi).eq.0) then
+                        bc(offbc+indi) = bc(offbc+indi) - value
+                     end if
                   end if
-               end if
+               end do
             end if
 
             ! zero entry
@@ -548,19 +567,23 @@ subroutine sm_apply_bc(matrixtype,ifix,lifix,fixv,lfixv,nnz,i_sparse,j_sparse,a_
                a_sparse(ia) = 0.0_kr
             end if
          ! diagonal entries
-         else 
+         else
             ! fixed row
             if (ifix(indi).ne.0) then
-               fixval = fixv(indi)
                aval   = a_sparse(ia)
                if (abs(aval).lt.numerical_zero) then
                   a_sparse(ia) = auxval
                   aval         = auxval
                end if
-               if (fixval.ne.0.0_kr.and.aval.ne.0.0_kr) then
-                  value = aval*fixval
-                  bc(indi) = bc(indi) + value
-               end if
+               do icol = 1,nrhs_use
+                  offbc = (icol-1)*lifix
+                  offfixv = (min(icol,nfixv)-1)*lifix
+                  fixval = fixv(offfixv+indi)
+                  if (fixval.ne.0.0_kr.and.aval.ne.0.0_kr) then
+                     value = aval*fixval
+                     bc(offbc+indi) = bc(offbc+indi) + value
+                  end if
+               end do
                is_diag_fixed(indi) = .true.
             end if
          end if
@@ -579,14 +602,17 @@ subroutine sm_apply_bc(matrixtype,ifix,lifix,fixv,lfixv,nnz,i_sparse,j_sparse,a_
                 call error ( routine_name, ' No space left in matrix for adding new entries induced by BC.' )
             end if
 
-            fixval = fixv(i)
-
             i_sparse(newplace) = i
             j_sparse(newplace) = i
-
             a_sparse(newplace) = auxval
-            value = auxval*fixval
-            bc(i) = bc(i) + value
+
+            do icol = 1,nrhs_use
+               offbc = (icol-1)*lifix
+               offfixv = (min(icol,nfixv)-1)*lifix
+               fixval = fixv(offfixv+i)
+               value = auxval*fixval
+               bc(offbc+i) = bc(offbc+i) + value
+            end do
 
             is_diag_fixed(i) = .true.
 
@@ -601,8 +627,10 @@ end subroutine
 !****************************************************
 subroutine sm_prepare_rhs(ifix,lifix,bc,lbc,rhs,lrhs)
 !****************************************************
-! Subroutine for preparation of RHS so that it satisfy Dirichlet BC 
+! Subroutine for preparation of RHS so that it satisfy Dirichlet BC
 ! For nonhomogeneous Dirichlet BC using array BC from subroutine SM_APPLY_BC.
+! RHS/BC may carry NRHS stacked blocks (detected from LRHS/LIFIX); IFIX
+! (shared) is applied to every block.
 
       implicit none
 
@@ -611,9 +639,15 @@ subroutine sm_prepare_rhs(ifix,lifix,bc,lbc,rhs,lrhs)
       real(kr),intent(in)    :: bc(lbc)
       real(kr),intent(inout) :: rhs(lrhs)
 
+      integer :: nrhs_use, icol, off
+
 ! Natural RHS is zero in constraints
       if (lifix.gt.0) then
-         where(ifix.ne.0) rhs = 0.0_kr
+         nrhs_use = lrhs / lifix
+         do icol = 1,nrhs_use
+            off = (icol-1)*lifix
+            where(ifix.ne.0) rhs(off+1:off+lifix) = 0.0_kr
+         end do
       end if
 
 ! Add eliminated variables from BC (if it has sense)
@@ -821,10 +855,15 @@ END SUBROUTINE sm_sort
 
 !**************************************************************************
 subroutine sm_vec_mult(matrixtype, nnz, i_sparse, j_sparse, a_sparse, la, &
-                       vec_in,lvec_in, vec_out,lvec_out)
+                       vec_in,lvec_in, vec_out,lvec_out, ncol)
 !**************************************************************************
-! Subroutine for multiplication of sparse matrix in IJA format 
+! Subroutine for multiplication of sparse matrix in IJA format
 ! with a vector vec_in, result in vec_out
+! If NCOL is present and greater than 1, VEC_IN/VEC_OUT are treated as
+! NCOL vectors of length LVEC_IN/NCOL, LVEC_OUT/NCOL concatenated one after
+! another (the same flattened (n,ncol) convention used elsewhere for multiple
+! right-hand sides, e.g. DD_SOLVE_AUG), and the matrix is walked only once,
+! applying each nonzero entry to all NCOL columns.
 
       implicit none
 
@@ -844,6 +883,9 @@ subroutine sm_vec_mult(matrixtype, nnz, i_sparse, j_sparse, a_sparse, la, &
       real(kr),intent(in) :: vec_in(lvec_in)
       real(kr),intent(out):: vec_out(lvec_out)
 
+! Number of right-hand-side columns stacked in vec_in/vec_out (default 1)
+      integer,optional,intent(in) :: ncol
+
 ! Zero the output vector
       vec_out = 0.0_kr
 
@@ -852,11 +894,11 @@ subroutine sm_vec_mult(matrixtype, nnz, i_sparse, j_sparse, a_sparse, la, &
       case (0)
          ! matrix is stored whole
          call sm_vec_mult_full(nnz, i_sparse, j_sparse, a_sparse, la, &
-                               vec_in,lvec_in, vec_out,lvec_out)
+                               vec_in,lvec_in, vec_out,lvec_out, ncol)
       case (1,2)
          ! only one triangle of matrix is stored
          call sm_vec_mult_sym(nnz, i_sparse, j_sparse, a_sparse, la, &
-                              vec_in,lvec_in, vec_out,lvec_out)
+                              vec_in,lvec_in, vec_out,lvec_out, ncol=ncol)
       case default
          write(*,*) 'sm_vec_mult: Unknown type of matrix. Maybe MATRIXTYPE not set.'
          stop
@@ -927,10 +969,11 @@ end subroutine
 
 !*******************************************************************
 subroutine sm_vec_mult_full(nnz, i_sparse, j_sparse, a_sparse, la, &
-                            vec_in,lvec_in, vec_out,lvec_out)
+                            vec_in,lvec_in, vec_out,lvec_out, ncol)
 !*******************************************************************
-! Subroutine for multiplication of FULL sparse matrix in IJA format 
+! Subroutine for multiplication of FULL sparse matrix in IJA format
 ! with a vector vec_in, result in vec_out
+! See SM_VEC_MULT for the meaning of the optional NCOL argument.
       use module_utils, only: error_exit
 
       implicit none
@@ -944,15 +987,27 @@ subroutine sm_vec_mult_full(nnz, i_sparse, j_sparse, a_sparse, la, &
       real(kr),intent(in) :: vec_in(lvec_in)
       real(kr),intent(out):: vec_out(lvec_out)
 
-! local variables
-      integer:: ia, indi, indj
+! Number of right-hand-side columns stacked in vec_in/vec_out (default 1)
+      integer,optional,intent(in) :: ncol
 
-! Do the multiplication for each non-zero entry
+! local variables
+      integer:: ia, indi, indj, icol, ncol_use, n_in, n_out, offi, offj
+
+      ncol_use = 1
+      if (present(ncol)) ncol_use = ncol
+      n_in  = lvec_in  / ncol_use
+      n_out = lvec_out / ncol_use
+
+! Do the multiplication for each non-zero entry, for all columns at once
       do ia = 1,nnz
          indi  = i_sparse(ia)
          indj  = j_sparse(ia)
 
-         vec_out(indi) = vec_out(indi) + a_sparse(ia)*vec_in(indj)
+         do icol = 1,ncol_use
+            offi = (icol-1)*n_out
+            offj = (icol-1)*n_in
+            vec_out(offi+indi) = vec_out(offi+indi) + a_sparse(ia)*vec_in(offj+indj)
+         end do
       end do
 
       return
@@ -1022,11 +1077,12 @@ end subroutine
 !******************************************************************
 subroutine sm_vec_mult_sym(nnz, i_sparse, j_sparse, a_sparse, la, &
                            vec_in,lvec_in, vec_out,lvec_out, &
-                           mask,lmask,match)
+                           mask,lmask,match, ncol)
 !******************************************************************
-! Subroutine for multiplication of SYMMETRIC sparse matrix in IJA format 
+! Subroutine for multiplication of SYMMETRIC sparse matrix in IJA format
 ! with a vector vec_in, result in vec_out
 ! Only upper triangle of the matrix is stored
+! See SM_VEC_MULT for the meaning of the optional NCOL argument.
       use module_utils, only: error_exit
 
       implicit none
@@ -1052,9 +1108,17 @@ subroutine sm_vec_mult_sym(nnz, i_sparse, j_sparse, a_sparse, la, &
       ! false false -> interior block     A_11
       logical,optional,intent(in)  ::  match(2)
 
+! Number of right-hand-side columns stacked in vec_in/vec_out (default 1)
+      integer,optional,intent(in) :: ncol
+
 ! local variables
-      integer:: ia, indi, indj
+      integer:: ia, indi, indj, icol, ncol_use, n_in, n_out, offi, offj
       logical:: use_mask, rowmatch, colmatch, multnormal = .false., multtranspose = .false., offdiagblock=.false.
+
+      ncol_use = 1
+      if (present(ncol)) ncol_use = ncol
+      n_in  = lvec_in  / ncol_use
+      n_out = lvec_out / ncol_use
 
       if (present(mask)) then
          use_mask = .true.
@@ -1071,7 +1135,7 @@ subroutine sm_vec_mult_sym(nnz, i_sparse, j_sparse, a_sparse, la, &
          use_mask = .false.
       end if
 
-! Do the multiplication for each non-zero entry and its transpose
+! Do the multiplication for each non-zero entry and its transpose, for all columns at once
       do ia = 1,nnz
          indi  = i_sparse(ia)
          indj  = j_sparse(ia)
@@ -1095,21 +1159,25 @@ subroutine sm_vec_mult_sym(nnz, i_sparse, j_sparse, a_sparse, la, &
             end if
          end if
 
-         if (.not.offdiagblock) then
-            vec_out(indi) = vec_out(indi) + a_sparse(ia)*vec_in(indj)
-            if (indi.ne.indj) then
-               vec_out(indj) = vec_out(indj) + a_sparse(ia)*vec_in(indi)
-            end if
-         else
-            if (multnormal) then
-               vec_out(indi) = vec_out(indi) + a_sparse(ia)*vec_in(indj)
-            else if (multtranspose) then
-               vec_out(indj) = vec_out(indj) + a_sparse(ia)*vec_in(indi)
+         do icol = 1,ncol_use
+            offi = (icol-1)*n_out
+            offj = (icol-1)*n_in
+            if (.not.offdiagblock) then
+               vec_out(offi+indi) = vec_out(offi+indi) + a_sparse(ia)*vec_in(offj+indj)
+               if (indi.ne.indj) then
+                  vec_out(offi+indj) = vec_out(offi+indj) + a_sparse(ia)*vec_in(offj+indi)
+               end if
             else
-               write(*,*) 'sm_vec_mult_sym:',' Strange combination of logical values.'
-               stop
+               if (multnormal) then
+                  vec_out(offi+indi) = vec_out(offi+indi) + a_sparse(ia)*vec_in(offj+indj)
+               else if (multtranspose) then
+                  vec_out(offi+indj) = vec_out(offi+indj) + a_sparse(ia)*vec_in(offj+indi)
+               else
+                  write(*,*) 'sm_vec_mult_sym:',' Strange combination of logical values.'
+                  stop
+               end if
             end if
-         end if
+         end do
       end do
 
 ! default optional parameters

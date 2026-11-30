@@ -293,13 +293,13 @@ subroutine bddcml_upload_subdomain_data_c(nelem, nnod, ndof, ndim, meshdim, &
                                         isngn,lisngn, isvgvn,lisvgvn, isegn,lisegn, &
                                         xyz,lxyz1,lxyz2, &
                                         ifix,lifix, fixv,lfixv, &
-                                        rhs,lrhs, is_rhs_complete_int, &
+                                        rhs,lrhs, 1, is_rhs_complete_int, &
                                         sol,lsol, &
                                         matrixtype, i_sparse, j_sparse, a_sparse, la, is_assembled_int,&
                                         user_constraints,luser_constraints1,luser_constraints2,&
                                         element_data,lelement_data1,lelement_data2, &
                                         dof_data,ldof_data, &
-                                        find_components_int, use_dual_mesh_graph_int, neighbouring) 
+                                        find_components_int, use_dual_mesh_graph_int, neighbouring)
 end subroutine
 
 !************************************************************************************************

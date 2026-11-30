@@ -599,7 +599,7 @@ program bddcml_local
                                            isngns,lisngns, isvgvns,lisvgvns, isegns,lisegns, &
                                            xyzs,lxyzs1,lxyzs2, &
                                            ifixs,lifixs, fixvs,lfixvs, &
-                                           rhss,lrhss, is_rhs_complete_int, &
+                                           rhss,lrhss, 1, is_rhs_complete_int, &
                                            sols,lsols, &
                                            matrixtype, i_sparse, j_sparse, a_sparse, la, is_assembled_int, &
                                            user_constraints,luser_constraints1,luser_constraints2, &

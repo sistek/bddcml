@@ -87,7 +87,7 @@
 
     !******************************************************************************************************
           subroutine krylov_bddcpcg(comm_all,tol,maxit,ndecrmax, recycling, max_number_of_stored_vectors, &
-                                    num_iter, converged_reason, cond)
+                                    num_iter, converged_reason, cond, cond_all)
     !******************************************************************************************************
     ! subroutine realizing PCG algorithm with vectors distributed by subdomains
 
@@ -129,8 +129,13 @@
           !  = -2 - reached limit on number of iterations with nondecreasing residual
           integer,intent(out) :: converged_reason
 
-          ! estimated condition number
+          ! estimated condition number - worst (maximum) over all right-hand
+          ! sides when NRHS>1, so existing callers keep getting one sensible number
           real(kr),intent(out) :: cond
+
+          ! estimated condition number for each right-hand side independently
+          ! (optional - present only for callers that want the full per-RHS detail)
+          real(kr),intent(out),optional :: cond_all(:)
 
           ! local vars
           character(*),parameter:: routine_name = 'KRYLOV_BDDCPCG'
@@ -151,25 +156,40 @@
           integer :: lsoli, lp
           integer :: ndofis, nnodis
 
-          ! PCG vars
-          real(kr) :: normrhs, normrhs2, normrhs2_loc, normrhs2_sub
-          real(kr) :: normres, normres0, normres2, normres2_loc, normres2_sub
-          real(kr) :: normres_act, normres2_act, normres2_act_loc, normres2_act_sub
-          real(kr) :: rmp, rmp_loc, rmp_sub
-          real(kr) :: pap, pap_loc, pap_sub
-          real(kr) :: rmpold
-          real(kr) :: alpha, beta
-          real(kr) :: relres, lastres
-          real(kr) :: relres_act
+          ! number of right-hand sides batched together in this solve, and the
+          ! per-RHS-column index/offset used throughout (NDOFIS is the per-column
+          ! interface size; a column K occupies indices (K-1)*NDOFIS+1 : K*NDOFIS)
+          integer :: nrhs_use, icol, offi
+
+          ! PCG vars - one entry per right-hand side column (batched, no cross-column
+          ! coupling: the recurrences below are mathematically NRHS_USE independent CG
+          ! runs, only the expensive operator/preconditioner applies are batched)
+          real(kr) :: normrhs2_loc_s, normrhs2_sub
+          real(kr) :: normres2_loc_s, normres2_sub
+          real(kr) :: normres2_act_loc_s, normres2_act_sub
+          real(kr) :: rmp_loc_s, rmp_sub
+          real(kr) :: pap_loc_s, pap_sub
+          real(kr),allocatable :: normrhs(:), normrhs2(:), normrhs2_loc(:)
+          real(kr),allocatable :: normres(:), normres0(:), normres2(:), normres2_loc(:)
+          real(kr),allocatable :: normres_act(:), normres2_act(:), normres2_act_loc(:)
+          real(kr),allocatable :: rmp(:), rmp_loc(:)
+          real(kr),allocatable :: pap(:), pap_loc(:)
+          real(kr),allocatable :: rmpold(:)
+          real(kr),allocatable :: alpha(:), beta(:)
+          real(kr),allocatable :: relres(:), relres_act(:)
+          real(kr) :: lastres
 
           ! MPI vars
           integer :: ierr
 
-          ! Condition number estimation
-          real(kr),allocatable :: diag(:)
-          real(kr),allocatable :: subdiag(:)
+          ! Condition number estimation - the Lanczos tridiagonal matrix is
+          ! built independently per right-hand side (a cheap, small-size
+          ! computation, unlike the batched operator/preconditioner applies),
+          ! so DIAG/SUBDIAG carry a trailing column per RHS
+          real(kr),allocatable :: diag(:,:)
+          real(kr),allocatable :: subdiag(:,:)
           integer :: nw, ldiag, lsubdiag
-          real(kr) :: eigmin, eigmax
+          real(kr),allocatable :: eigmin(:), eigmax(:), cond_col(:)
 
           ! Recycling of Krylov spaces
           integer :: ibasis, jbasis
@@ -223,37 +243,65 @@
              call densela_init(DENSELA_MAGMA, myid)
           end if
 
-          ! Prepare data for Lanczos estimation
-          ldiag    = maxit + 1
-          lsubdiag = maxit 
-          allocate(diag(ldiag))
-          allocate(subdiag(lsubdiag))
-          diag(:) = 0._kr
-          subdiag(:) = 0._kr
-
           ! prepare data and memory for PCG
           call levels_get_number_of_subdomains(ilevel,nsub,nsub_loc)
+          call levels_get_nrhs(ilevel,nrhs_use)
+
+          ! Krylov-subspace recycling is not yet generalized to independent
+          ! per-RHS bases (a materially harder numerical problem than batching
+          ! the operator/preconditioner applies) - refuse rather than silently
+          ! compute something wrong. The Lanczos condition-number estimate,
+          ! by contrast, IS computed independently per RHS below (cheap,
+          ! small-size linear algebra, unlike the batched applies).
+          if (recycling .and. nrhs_use.gt.1) then
+             call error(routine_name,'Krylov-subspace recycling is not yet supported together with NRHS > 1.')
+          end if
+
+          if (present(cond_all)) then
+             if (size(cond_all) .ne. nrhs_use) then
+                call error(routine_name,'Size of COND_ALL does not match NRHS.')
+             end if
+          end if
+
+          ! Prepare data for Lanczos estimation - one tridiagonal matrix per RHS
+          ldiag    = maxit + 1
+          lsubdiag = maxit
+          allocate(diag(ldiag,nrhs_use))
+          allocate(subdiag(lsubdiag,nrhs_use))
+          diag(:,:) = 0._kr
+          subdiag(:,:) = 0._kr
+          allocate(eigmin(nrhs_use), eigmax(nrhs_use), cond_col(nrhs_use))
+
+          allocate(normrhs(nrhs_use), normrhs2(nrhs_use), normrhs2_loc(nrhs_use))
+          allocate(normres(nrhs_use), normres0(nrhs_use), normres2(nrhs_use), normres2_loc(nrhs_use))
+          allocate(normres_act(nrhs_use), normres2_act(nrhs_use), normres2_act_loc(nrhs_use))
+          allocate(rmp(nrhs_use), rmp_loc(nrhs_use))
+          allocate(pap(nrhs_use), pap_loc(nrhs_use))
+          allocate(rmpold(nrhs_use))
+          allocate(alpha(nrhs_use), beta(nrhs_use))
+          allocate(relres(nrhs_use), relres_act(nrhs_use))
+
           lcommon_krylov_data = nsub_loc
           allocate(common_krylov_data(lcommon_krylov_data))
           lpcg_data = nsub_loc
           allocate(pcg_data(lpcg_data))
           do isub_loc = 1,nsub_loc
              call levels_dd_get_interface_size(ilevel,isub_loc, ndofis, nnodis)
-             pcg_data(isub_loc)%lsoli = ndofis
+             pcg_data(isub_loc)%lsoli = ndofis*nrhs_use
              allocate(pcg_data(isub_loc)%soli(pcg_data(isub_loc)%lsoli))
-             pcg_data(isub_loc)%lrhsi = ndofis
+             pcg_data(isub_loc)%lrhsi = ndofis*nrhs_use
              allocate(pcg_data(isub_loc)%rhsi(pcg_data(isub_loc)%lrhsi))
-             pcg_data(isub_loc)%lresi = ndofis
+             pcg_data(isub_loc)%lresi = ndofis*nrhs_use
              allocate(pcg_data(isub_loc)%resi(pcg_data(isub_loc)%lresi))
-             pcg_data(isub_loc)%lap   = ndofis
+             pcg_data(isub_loc)%lap   = ndofis*nrhs_use
              allocate(pcg_data(isub_loc)%ap(pcg_data(isub_loc)%lap))
-             pcg_data(isub_loc)%lp    = ndofis
+             pcg_data(isub_loc)%lp    = ndofis*nrhs_use
              allocate(pcg_data(isub_loc)%p(pcg_data(isub_loc)%lp))
-             pcg_data(isub_loc)%lz    = ndofis
+             pcg_data(isub_loc)%lz    = ndofis*nrhs_use
              allocate(pcg_data(isub_loc)%z(pcg_data(isub_loc)%lz))
           end do
 
-          ! edits for recycling of Krylov space
+          ! edits for recycling of Krylov space (NRHS_USE == 1 here, enforced above)
           if (recycling) then
              ! allocate when called first
              if (.not. is_recycling_prepared) then
@@ -284,28 +332,38 @@
                 allocate(recycling_scaling_of_basis(lrecycling_scaling_of_basis))
 
                 ! prepare arrays to default value
+                ! (third dimension is the RHS column - always 1 here since
+                ! recycling is restricted to NRHS_USE==1, see the check above)
                 do isub_loc = 1,nsub_loc
                    call levels_dd_get_interface_size(ilevel,isub_loc, ndofis, nnodis)
 
                    ! matrix of deflation basis V
                    recycling_basis(isub_loc)%lv1 = ndofis
                    recycling_basis(isub_loc)%lv2 = max_number_of_stored_vectors
-                   allocate(recycling_basis(isub_loc)%v(recycling_basis(isub_loc)%lv1,recycling_basis(isub_loc)%lv2))
+                   recycling_basis(isub_loc)%lv3 = nrhs_use
+                   allocate(recycling_basis(isub_loc)%v(recycling_basis(isub_loc)%lv1,recycling_basis(isub_loc)%lv2,&
+                                                        recycling_basis(isub_loc)%lv3))
                    ! matrix of deflation basis W = A*V
                    recycling_basis(isub_loc)%lw1 = ndofis
                    recycling_basis(isub_loc)%lw2 = max_number_of_stored_vectors
-                   allocate(recycling_basis(isub_loc)%w(recycling_basis(isub_loc)%lw1,recycling_basis(isub_loc)%lw2))
+                   recycling_basis(isub_loc)%lw3 = nrhs_use
+                   allocate(recycling_basis(isub_loc)%w(recycling_basis(isub_loc)%lw1,recycling_basis(isub_loc)%lw2,&
+                                                        recycling_basis(isub_loc)%lw3))
 
                    ! buffer matrix of search directions p
                    recycling_basis(isub_loc)%lp_buffer1 = ndofis
                    recycling_basis(isub_loc)%lp_buffer2 = max_number_of_stored_vectors
+                   recycling_basis(isub_loc)%lp_buffer3 = nrhs_use
                    allocate(recycling_basis(isub_loc)%p_buffer(recycling_basis(isub_loc)%lp_buffer1,&
-                                                               recycling_basis(isub_loc)%lp_buffer2))
+                                                               recycling_basis(isub_loc)%lp_buffer2,&
+                                                               recycling_basis(isub_loc)%lp_buffer3))
                    ! buffer matrix of vectors A*p
                    recycling_basis(isub_loc)%lap_buffer1 = ndofis
                    recycling_basis(isub_loc)%lap_buffer2 = max_number_of_stored_vectors
+                   recycling_basis(isub_loc)%lap_buffer3 = nrhs_use
                    allocate(recycling_basis(isub_loc)%ap_buffer(recycling_basis(isub_loc)%lap_buffer1,&
-                                                                recycling_basis(isub_loc)%lap_buffer2))
+                                                                recycling_basis(isub_loc)%lap_buffer2,&
+                                                                recycling_basis(isub_loc)%lap_buffer3))
                 end do
 
                 is_recycling_prepared = .true.
@@ -327,7 +385,7 @@
              call levels_prepare_interface_initial_data(isub_loc,pcg_data(isub_loc)%soli,pcg_data(isub_loc)%lsoli,&
                                                                  pcg_data(isub_loc)%resi,pcg_data(isub_loc)%lresi)
              ! fix boundary conditions in residual to zero
-             call levels_dd_fix_bc_interface_dual(ilevel,isub_loc,pcg_data(isub_loc)%resi,pcg_data(isub_loc)%lresi)
+             call levels_dd_fix_bc_interface_dual(ilevel,isub_loc,pcg_data(isub_loc)%resi,pcg_data(isub_loc)%lresi,nrhs_use)
           end do
 
           ! store the initial right-hand side in a separate array
@@ -342,15 +400,22 @@
              call time_start
           end if
 !-----profile
-          normrhs2_loc = 0._kr
-          do isub_loc = 1,nsub_loc
-             call levels_dd_dotprod_local(ilevel,isub_loc,pcg_data(isub_loc)%resi,pcg_data(isub_loc)%lresi, &
-                                          pcg_data(isub_loc)%resi,pcg_data(isub_loc)%lresi, &
-                                          normrhs2_sub)
-             normrhs2_loc = normrhs2_loc + normrhs2_sub
+          do icol = 1,nrhs_use
+             normrhs2_loc_s = 0._kr
+             do isub_loc = 1,nsub_loc
+                offi = (icol-1)*(pcg_data(isub_loc)%lresi/nrhs_use)
+                call levels_dd_dotprod_local(ilevel,isub_loc,&
+                                             pcg_data(isub_loc)%resi(offi+1:offi+pcg_data(isub_loc)%lresi/nrhs_use),&
+                                             pcg_data(isub_loc)%lresi/nrhs_use, &
+                                             pcg_data(isub_loc)%resi(offi+1:offi+pcg_data(isub_loc)%lresi/nrhs_use),&
+                                             pcg_data(isub_loc)%lresi/nrhs_use, &
+                                             normrhs2_sub)
+                normrhs2_loc_s = normrhs2_loc_s + normrhs2_sub
+             end do
+             normrhs2_loc(icol) = normrhs2_loc_s
           end do
     !***************************************************************PARALLEL
-          call MPI_ALLREDUCE(normrhs2_loc,normrhs2, 1, MPI_DOUBLE_PRECISION,&
+          call MPI_ALLREDUCE(normrhs2_loc,normrhs2, nrhs_use, MPI_DOUBLE_PRECISION,&
                              MPI_SUM, comm_all, ierr) 
     !***************************************************************PARALLEL
 !-----profile
@@ -364,17 +429,18 @@
           normrhs = sqrt(normrhs2)
           if (debug) then
              if (myid.eq.0) then
-                call info(routine_name,'Norm of the right-hand side =',normrhs)
+                call info(routine_name,'Max norm of the right-hand side over all RHS =',maxval(normrhs))
              end if
           end if
 
           ! Check of zero right-hand side => all zero solution
-          if (normrhs.eq.0.0D0) then
+          if (all(normrhs.eq.0.0D0)) then
              if (myid.eq.0) then
                 call warning(routine_name,'initial right-hand side zero => zero solution')
              end if
              return 
           end if
+
 
           ! get initial residual
           ! r_0 = g - A*u_0
@@ -443,7 +509,7 @@
 
           do isub_loc = 1,nsub_loc
              ! fix boundary conditions in residual to zero
-             call levels_dd_fix_bc_interface_dual(ilevel,isub_loc,pcg_data(isub_loc)%ap,pcg_data(isub_loc)%lap)
+             call levels_dd_fix_bc_interface_dual(ilevel,isub_loc,pcg_data(isub_loc)%ap,pcg_data(isub_loc)%lap,nrhs_use)
           end do
 
           ! update residual
@@ -462,15 +528,22 @@
              call time_start
           end if
 !-----profile
-          normres2_loc = 0._kr
-          do isub_loc = 1,nsub_loc
-             call levels_dd_dotprod_local(ilevel,isub_loc,pcg_data(isub_loc)%resi,pcg_data(isub_loc)%lresi, &
-                                          pcg_data(isub_loc)%resi,pcg_data(isub_loc)%lresi, &
-                                          normres2_sub)
-             normres2_loc = normres2_loc + normres2_sub
+          do icol = 1,nrhs_use
+             normres2_loc_s = 0._kr
+             do isub_loc = 1,nsub_loc
+                offi = (icol-1)*(pcg_data(isub_loc)%lresi/nrhs_use)
+                call levels_dd_dotprod_local(ilevel,isub_loc,&
+                                             pcg_data(isub_loc)%resi(offi+1:offi+pcg_data(isub_loc)%lresi/nrhs_use),&
+                                             pcg_data(isub_loc)%lresi/nrhs_use, &
+                                             pcg_data(isub_loc)%resi(offi+1:offi+pcg_data(isub_loc)%lresi/nrhs_use),&
+                                             pcg_data(isub_loc)%lresi/nrhs_use, &
+                                             normres2_sub)
+                normres2_loc_s = normres2_loc_s + normres2_sub
+             end do
+             normres2_loc(icol) = normres2_loc_s
           end do
     !***************************************************************PARALLEL
-          call MPI_ALLREDUCE(normres2_loc,normres2, 1, MPI_DOUBLE_PRECISION,&
+          call MPI_ALLREDUCE(normres2_loc,normres2, nrhs_use, MPI_DOUBLE_PRECISION,&
                              MPI_SUM, comm_all, ierr) 
     !***************************************************************PARALLEL
 !-----profile
@@ -484,12 +557,12 @@
           normres0 = sqrt(normres2)
           if (debug) then
              if (myid.eq.0) then
-                call info(routine_name,'Norm of the initial residual =',normres0)
+                call info(routine_name,'Max norm of the initial residual over all RHS =',maxval(normres0))
              end if
           end if
 
           ! Check of zero right-hand side => all zero solution
-          if (normres0.eq.0.0D0) then
+          if (all(normres0.eq.0.0D0)) then
              if (myid.eq.0) then
                 call warning(routine_name,'initial residual zero => initial solution exact')
              end if
@@ -515,11 +588,11 @@
                    lauxmat1 = recycling_basis(isub_loc)%lw1
                    lauxmat2 = nactive_cols_recycling_basis
                    allocate(auxmat(lauxmat1,lauxmat2))
-                   auxmat = recycling_basis(isub_loc)%w(:,1:nactive_cols_recycling_basis)
+                   auxmat = recycling_basis(isub_loc)%w(:,1:nactive_cols_recycling_basis,1)
                    do j = 1,nactive_cols_recycling_basis
                       call levels_dd_weightsi_apply(1,isub_loc,auxmat(:,j),lauxmat1)
                    end do
-                   vtw_loc = vtw_loc + matmul(transpose(recycling_basis(isub_loc)%v(:,1:nactive_cols_recycling_basis)), &
+                   vtw_loc = vtw_loc + matmul(transpose(recycling_basis(isub_loc)%v(:,1:nactive_cols_recycling_basis,1)), &
                                               auxmat(:,1:nactive_cols_recycling_basis))
                    deallocate(auxmat)
                 !do ibasis = 1,nactive_cols_recycling_basis
@@ -582,13 +655,13 @@
                 ! prepare the GPU matrices when the basis is final
                 if (krylov_use_gpus .and. is_recycling_ritz_converged .and. .not. recycling_basis(isub_loc)%is_dv_prepared) then
                    call densela_copy_matrix_to_gpu(DENSELA_MAGMA, recycling_basis(isub_loc)%lv1, nactive_cols_recycling_basis, &
-                                                   recycling_basis(isub_loc)%v, recycling_basis(isub_loc)%dv, &
+                                                   recycling_basis(isub_loc)%v(:,:,1), recycling_basis(isub_loc)%dv, &
                                                    recycling_basis(isub_loc)%lv1)
                    recycling_basis(isub_loc)%is_dv_prepared = .true.
                 end if
                 if (krylov_use_gpus .and. is_recycling_ritz_converged .and. .not. recycling_basis(isub_loc)%is_dw_prepared) then
                    call densela_copy_matrix_to_gpu(DENSELA_MAGMA, recycling_basis(isub_loc)%lw1, nactive_cols_recycling_basis, &
-                                                   recycling_basis(isub_loc)%w, recycling_basis(isub_loc)%dw, &
+                                                   recycling_basis(isub_loc)%w(:,:,1), recycling_basis(isub_loc)%dw, &
                                                    recycling_basis(isub_loc)%lw1)
                    recycling_basis(isub_loc)%is_dw_prepared = .true.
                 end if
@@ -623,7 +696,7 @@
                    ! use the CPU version
                    call densela_gemv(DENSELA_LAPACK, trans, &
                                      recycling_basis(isub_loc)%lv1, nactive_cols_recycling_basis, &
-                                     lapack_alpha, recycling_basis(isub_loc)%v, recycling_basis(isub_loc)%lv1, &
+                                     lapack_alpha, recycling_basis(isub_loc)%v(:,:,1), recycling_basis(isub_loc)%lv1, &
                                      aux, incx, lapack_beta, vtb_loc, incy)
                 end if
                 deallocate(aux)
@@ -660,7 +733,7 @@
                    ! use the CPU version
                    call densela_gemv(DENSELA_LAPACK, trans, &
                                      recycling_basis(isub_loc)%lv1, nactive_cols_recycling_basis, &
-                                     lapack_alpha, recycling_basis(isub_loc)%v, recycling_basis(isub_loc)%lv1, &
+                                     lapack_alpha, recycling_basis(isub_loc)%v(:,:,1), recycling_basis(isub_loc)%lv1, &
                                      vtb, incx, lapack_beta, pcg_data(isub_loc)%z, incy)
                 end if
                 ! u_I <- u_I + u_P - projected part of solution
@@ -716,7 +789,7 @@
              normres = sqrt(normres2)
              if (debug) then
                 if (myid.eq.0) then
-                   call info(routine_name,'Norm of the first residual =',normres)
+                   call info(routine_name,'Norm of the first residual =',normres(1))
                 end if
              end if
 
@@ -733,7 +806,7 @@
              ! compute it as relative residual with respect to initial residual
              relres = normres/normres0
           end if
-          if (relres.lt.tol) then
+          if (all(relres.lt.tol)) then
              iter = 0
              if (myid.eq.0) then
                 call info(routine_name,'Number of PCG iterations:',iter)
@@ -784,17 +857,23 @@
              call time_start
           end if
 !-----profile
-          rmp_loc = 0._kr
-          do isub_loc = 1,nsub_loc
-             call levels_dd_dotprod_local(ilevel,isub_loc, &
-                                          pcg_data(isub_loc)%resi,pcg_data(isub_loc)%lresi, &
-                                          pcg_data(isub_loc)%p,pcg_data(isub_loc)%lp, &
-                                          rmp_sub)
-             rmp_loc = rmp_loc + rmp_sub
+          do icol = 1,nrhs_use
+             rmp_loc_s = 0._kr
+             do isub_loc = 1,nsub_loc
+                offi = (icol-1)*(pcg_data(isub_loc)%lresi/nrhs_use)
+                call levels_dd_dotprod_local(ilevel,isub_loc, &
+                                             pcg_data(isub_loc)%resi(offi+1:offi+pcg_data(isub_loc)%lresi/nrhs_use), &
+                                             pcg_data(isub_loc)%lresi/nrhs_use, &
+                                             pcg_data(isub_loc)%p(offi+1:offi+pcg_data(isub_loc)%lp/nrhs_use), &
+                                             pcg_data(isub_loc)%lp/nrhs_use, &
+                                             rmp_sub)
+                rmp_loc_s = rmp_loc_s + rmp_sub
+             end do
+             rmp_loc(icol) = rmp_loc_s
           end do
     !***************************************************************PARALLEL
-          call MPI_ALLREDUCE(rmp_loc,rmp, 1, MPI_DOUBLE_PRECISION,          &
-                             MPI_SUM, comm_all, ierr) 
+          call MPI_ALLREDUCE(rmp_loc,rmp, nrhs_use, MPI_DOUBLE_PRECISION,          &
+                             MPI_SUM, comm_all, ierr)
     !***************************************************************PARALLEL
 !-----profile
           if (profile) then
@@ -814,7 +893,7 @@
 
           if (debug) then
              if (myid.eq.0) then
-                call info(routine_name,'rmp initial =',rmp)
+                call info(routine_name,'rmp initial =',maxval(rmp))
              end if
           end if
     
@@ -830,11 +909,11 @@
                 lauxmat1 = recycling_basis(isub_loc)%lv1
                 lauxmat2 = nactive_cols_recycling_basis
                 allocate(auxmat(lauxmat1,lauxmat2))
-                auxmat = recycling_basis(isub_loc)%v(:,1:nactive_cols_recycling_basis)
+                auxmat = recycling_basis(isub_loc)%v(:,1:nactive_cols_recycling_basis,1)
                 do j = 1,nactive_cols_recycling_basis
                    call levels_dd_weightsi_apply(1,isub_loc,auxmat(:,j),lauxmat1)
                 end do
-                vtv_loc = vtv_loc + matmul(transpose(recycling_basis(isub_loc)%v(:,1:nactive_cols_recycling_basis)), &
+                vtv_loc = vtv_loc + matmul(transpose(recycling_basis(isub_loc)%v(:,1:nactive_cols_recycling_basis,1)), &
                                            auxmat(:,1:nactive_cols_recycling_basis))
                 deallocate(auxmat)
                 !do ibasis = 1,nactive_cols_recycling_basis
@@ -898,7 +977,7 @@
              end if
 
              ! check convergence
-             if (relres.lt.tol) then
+             if (all(relres.lt.tol)) then
                 nw = iter-2
                 num_iter = iter - 1
                 if (myid.eq.0) then
@@ -950,7 +1029,7 @@
              end if
 
              ! Check of decreasing of residual
-             if (relres.lt.lastres) then
+             if (maxval(relres).lt.lastres) then
                 ndecr = 0
              else
                 ndecr = ndecr + 1
@@ -979,7 +1058,7 @@
                    exit
                 end if
              end if
-             lastres = relres
+             lastres = maxval(relres)
 
              ! multiply by system matrix
              ! ap = A * p
@@ -1024,17 +1103,23 @@
                 call time_start
              end if
 !-----profile
-             pap_loc = 0._kr
-             do isub_loc = 1,nsub_loc
-                call levels_dd_dotprod_local(ilevel,isub_loc, &
-                                             pcg_data(isub_loc)%p,pcg_data(isub_loc)%lp, &
-                                             pcg_data(isub_loc)%ap,pcg_data(isub_loc)%lap, &
-                                             pap_sub)
-                pap_loc = pap_loc + pap_sub
+             do icol = 1,nrhs_use
+                pap_loc_s = 0._kr
+                do isub_loc = 1,nsub_loc
+                   offi = (icol-1)*(pcg_data(isub_loc)%lp/nrhs_use)
+                   call levels_dd_dotprod_local(ilevel,isub_loc, &
+                                                pcg_data(isub_loc)%p(offi+1:offi+pcg_data(isub_loc)%lp/nrhs_use), &
+                                                pcg_data(isub_loc)%lp/nrhs_use, &
+                                                pcg_data(isub_loc)%ap(offi+1:offi+pcg_data(isub_loc)%lap/nrhs_use), &
+                                                pcg_data(isub_loc)%lap/nrhs_use, &
+                                                pap_sub)
+                   pap_loc_s = pap_loc_s + pap_sub
+                end do
+                pap_loc(icol) = pap_loc_s
              end do
     !***************************************************************PARALLEL
-             call MPI_ALLREDUCE(pap_loc,pap, 1, MPI_DOUBLE_PRECISION,          &
-                                MPI_SUM, comm_all, ierr) 
+             call MPI_ALLREDUCE(pap_loc,pap, nrhs_use, MPI_DOUBLE_PRECISION,          &
+                                MPI_SUM, comm_all, ierr)
     !***************************************************************PARALLEL
 !-----profile
              if (profile) then
@@ -1046,7 +1131,7 @@
 !-----profile
 
     ! Control of positive definiteness of system matrix
-             if (pap.le.0._kr) then
+             if (any(pap.le.0._kr)) then
                 if (myid.eq.0) then
                    call warning(routine_name,'System matrix not positive definite!')
                 end if
@@ -1054,7 +1139,7 @@
 
              if (debug) then
                 if (myid.eq.0) then
-                   call info(routine_name,'pap =',pap)
+                   call info(routine_name,'pap =',maxval(pap))
                 end if
              end if
 
@@ -1078,7 +1163,7 @@
                 !end if
 
                 ! scaling factor - make the basis vectors normalized
-                recycling_scaling_of_basis(iter) = 1._kr / sqrt(pap)
+                recycling_scaling_of_basis(iter) = 1._kr / sqrt(pap(1))
 
                 ! start from 1 for the current iterations
                 jbuffer = min(iter,max_number_of_stored_vectors)
@@ -1087,14 +1172,14 @@
                 if (jbuffer .eq. max_number_of_stored_vectors ) then
                    lstored = max_number_of_stored_vectors - 1
                    do isub_loc = 1,nsub_loc
-                      recycling_basis(isub_loc)%p_buffer(:,1:lstored)  = recycling_basis(isub_loc)%p_buffer(:,2:lstored+1)
-                      recycling_basis(isub_loc)%ap_buffer(:,1:lstored) = recycling_basis(isub_loc)%ap_buffer(:,2:lstored+1)
+                      recycling_basis(isub_loc)%p_buffer(:,1:lstored,1)  = recycling_basis(isub_loc)%p_buffer(:,2:lstored+1,1)
+                      recycling_basis(isub_loc)%ap_buffer(:,1:lstored,1) = recycling_basis(isub_loc)%ap_buffer(:,2:lstored+1,1)
                    end do
                    !recycling_idvtw(1:lstored) = recycling_idvtw(2:lstored+1)
                 end if
                 do isub_loc = 1,nsub_loc
-                   recycling_basis(isub_loc)%p_buffer(:,jbuffer)  = recycling_scaling_of_basis(iter) * pcg_data(isub_loc)%p(:)
-                   recycling_basis(isub_loc)%ap_buffer(:,jbuffer) = recycling_scaling_of_basis(iter) * pcg_data(isub_loc)%ap(:)
+                   recycling_basis(isub_loc)%p_buffer(:,jbuffer,1)  = recycling_scaling_of_basis(iter) * pcg_data(isub_loc)%p(:)
+                   recycling_basis(isub_loc)%ap_buffer(:,jbuffer,1) = recycling_scaling_of_basis(iter) * pcg_data(isub_loc)%ap(:)
                 end do
                 ! IDIAG <- [ IDIAG 1./p'Ap ]
                 !recycling_idvtw(jcol) = 1._kr / pap
@@ -1151,10 +1236,13 @@
              ! u   = u   + alpha*p
              ! res = res - alpha*ap
              do isub_loc = 1,nsub_loc
-                lsoli = pcg_data(isub_loc)%lsoli
-                do i = 1,lsoli
-                   pcg_data(isub_loc)%soli(i) = pcg_data(isub_loc)%soli(i) + alpha * pcg_data(isub_loc)%p(i)
-                   pcg_data(isub_loc)%resi(i) = pcg_data(isub_loc)%resi(i) - alpha * pcg_data(isub_loc)%ap(i)
+                lsoli = pcg_data(isub_loc)%lsoli / nrhs_use
+                do icol = 1,nrhs_use
+                   offi = (icol-1)*lsoli
+                   do i = 1,lsoli
+                      pcg_data(isub_loc)%soli(offi+i) = pcg_data(isub_loc)%soli(offi+i) + alpha(icol) * pcg_data(isub_loc)%p(offi+i)
+                      pcg_data(isub_loc)%resi(offi+i) = pcg_data(isub_loc)%resi(offi+i) - alpha(icol) * pcg_data(isub_loc)%ap(offi+i)
+                   end do
                 end do
              end do
 
@@ -1178,17 +1266,23 @@
                 call time_start
              end if
 !-----profile
-             normres2_loc = 0._kr
-             do isub_loc = 1,nsub_loc
-                call levels_dd_dotprod_local(ilevel,isub_loc, &
-                                             pcg_data(isub_loc)%resi,pcg_data(isub_loc)%lresi, &
-                                             pcg_data(isub_loc)%resi,pcg_data(isub_loc)%lresi, &
-                                             normres2_sub)
-                normres2_loc = normres2_loc + normres2_sub
+             do icol = 1,nrhs_use
+                normres2_loc_s = 0._kr
+                do isub_loc = 1,nsub_loc
+                   offi = (icol-1)*(pcg_data(isub_loc)%lresi/nrhs_use)
+                   call levels_dd_dotprod_local(ilevel,isub_loc, &
+                                                pcg_data(isub_loc)%resi(offi+1:offi+pcg_data(isub_loc)%lresi/nrhs_use), &
+                                                pcg_data(isub_loc)%lresi/nrhs_use, &
+                                                pcg_data(isub_loc)%resi(offi+1:offi+pcg_data(isub_loc)%lresi/nrhs_use), &
+                                                pcg_data(isub_loc)%lresi/nrhs_use, &
+                                                normres2_sub)
+                   normres2_loc_s = normres2_loc_s + normres2_sub
+                end do
+                normres2_loc(icol) = normres2_loc_s
              end do
     !***************************************************************PARALLEL
-             call MPI_ALLREDUCE(normres2_loc,normres2, 1, MPI_DOUBLE_PRECISION, &
-                                MPI_SUM, comm_all, ierr) 
+             call MPI_ALLREDUCE(normres2_loc,normres2, nrhs_use, MPI_DOUBLE_PRECISION, &
+                                MPI_SUM, comm_all, ierr)
     !***************************************************************PARALLEL
 !-----profile
              if (profile) then
@@ -1201,7 +1295,7 @@
              normres = sqrt(normres2)
              if (debug) then
                 if (myid.eq.0) then
-                   call info(routine_name,'normres =',normres)
+                   call info(routine_name,'max normres =',maxval(normres))
                 end if
              end if
 
@@ -1215,7 +1309,7 @@
              end if
              if (myid.eq.0) then
                 call info (routine_name, 'iteration: ',iter)
-                call info (routine_name, '          relative residual: ',relres)
+                call info (routine_name, '          max relative residual: ',maxval(relres))
              end if
 
              ! determine norm of the actual residual
@@ -1248,7 +1342,7 @@
 
                 ! fix boundary conditions in residual to zero
                 do isub_loc = 1,nsub_loc
-                   call levels_dd_fix_bc_interface_dual(ilevel,isub_loc,pcg_data(isub_loc)%ap,pcg_data(isub_loc)%lap)
+                   call levels_dd_fix_bc_interface_dual(ilevel,isub_loc,pcg_data(isub_loc)%ap,pcg_data(isub_loc)%lap,nrhs_use)
                 end do
 
                 ! compute residual
@@ -1266,17 +1360,23 @@
                    call time_start
                 end if
 !-----profile
-                normres2_act_loc = 0._kr
-                do isub_loc = 1,nsub_loc
-                   call levels_dd_dotprod_local(ilevel,isub_loc,pcg_data(isub_loc)%z,pcg_data(isub_loc)%lz, &
-                                                pcg_data(isub_loc)%z,pcg_data(isub_loc)%lz, &
-                                                normres2_act_sub)
-                   normres2_act_loc = normres2_act_loc + normres2_act_sub
+                do icol = 1,nrhs_use
+                   normres2_act_loc_s = 0._kr
+                   do isub_loc = 1,nsub_loc
+                      offi = (icol-1)*(pcg_data(isub_loc)%lz/nrhs_use)
+                      call levels_dd_dotprod_local(ilevel,isub_loc,&
+                                                   pcg_data(isub_loc)%z(offi+1:offi+pcg_data(isub_loc)%lz/nrhs_use), &
+                                                   pcg_data(isub_loc)%lz/nrhs_use, &
+                                                   pcg_data(isub_loc)%z(offi+1:offi+pcg_data(isub_loc)%lz/nrhs_use), &
+                                                   pcg_data(isub_loc)%lz/nrhs_use, &
+                                                   normres2_act_sub)
+                      normres2_act_loc_s = normres2_act_loc_s + normres2_act_sub
+                   end do
+                   normres2_act_loc(icol) = normres2_act_loc_s
                 end do
     !***************************************************************PARALLEL
-                call MPI_ALLREDUCE(normres2_act_loc,normres2_act, 1, MPI_DOUBLE_PRECISION,&
-                                   MPI_SUM, comm_all, ierr) 
-    !***************************************************************PARALLEL
+                call MPI_ALLREDUCE(normres2_act_loc,normres2_act, nrhs_use, MPI_DOUBLE_PRECISION,&
+                                   MPI_SUM, comm_all, ierr)
 !-----profile
                 if (profile) then
                    call time_end(t_scalar_product)
@@ -1288,7 +1388,7 @@
                 normres_act = sqrt(normres2_act)
                 if (debug) then
                    if (myid.eq.0) then
-                      call info(routine_name,'Norm of the actual residual =',normres_act)
+                      call info(routine_name,'Max norm of the actual residual =',maxval(normres_act))
                    end if
 
                    ! Evaluation of stopping criterion
@@ -1300,7 +1400,7 @@
                       relres_act = normres_act/normres0
                    end if
                    if (myid.eq.0) then
-                      call info (routine_name, '          relative actual residual: ',relres_act)
+                      call info (routine_name, '          max relative actual residual: ',maxval(relres_act))
                    end if
                 end if
              end if
@@ -1355,17 +1455,23 @@
                 call time_start
              end if
 !-----profile
-             rmp_loc = 0._kr
-             do isub_loc = 1,nsub_loc
-                call levels_dd_dotprod_local(ilevel,isub_loc, &
-                                             pcg_data(isub_loc)%resi,pcg_data(isub_loc)%lresi, &
-                                             pcg_data(isub_loc)%z,pcg_data(isub_loc)%lz, &
-                                             rmp_sub)
-                rmp_loc = rmp_loc + rmp_sub
+             do icol = 1,nrhs_use
+                rmp_loc_s = 0._kr
+                do isub_loc = 1,nsub_loc
+                   offi = (icol-1)*(pcg_data(isub_loc)%lresi/nrhs_use)
+                   call levels_dd_dotprod_local(ilevel,isub_loc, &
+                                                pcg_data(isub_loc)%resi(offi+1:offi+pcg_data(isub_loc)%lresi/nrhs_use), &
+                                                pcg_data(isub_loc)%lresi/nrhs_use, &
+                                                pcg_data(isub_loc)%z(offi+1:offi+pcg_data(isub_loc)%lz/nrhs_use), &
+                                                pcg_data(isub_loc)%lz/nrhs_use, &
+                                                rmp_sub)
+                   rmp_loc_s = rmp_loc_s + rmp_sub
+                end do
+                rmp_loc(icol) = rmp_loc_s
              end do
     !***************************************************************PARALLEL
-             call MPI_ALLREDUCE(rmp_loc,rmp, 1, MPI_DOUBLE_PRECISION,          &
-                                MPI_SUM, comm_all, ierr) 
+             call MPI_ALLREDUCE(rmp_loc,rmp, nrhs_use, MPI_DOUBLE_PRECISION,          &
+                                MPI_SUM, comm_all, ierr)
     !***************************************************************PARALLEL
 !-----profile
              if (profile) then
@@ -1377,7 +1483,7 @@
 !-----profile
 
              ! Check of positive definiteness of preconditioner matrix
-             if (rmp.le.0._kr) then
+             if (any(rmp.le.0._kr)) then
                 if (myid.eq.0) then
                    call warning(routine_name,'Preconditioner not positive definite!')
                 end if
@@ -1385,7 +1491,7 @@
 
              if (debug) then
                 if (myid.eq.0) then
-                   call info(routine_name,'rmp =',rmp)
+                   call info(routine_name,'rmp =',maxval(rmp))
                 end if
              end if
 
@@ -1395,41 +1501,52 @@
              ! Determination of new step direction P
              ! p = z + beta*p
              do isub_loc = 1,nsub_loc
-                lp = pcg_data(isub_loc)%lp
-                do i = 1,lp
-                   pcg_data(isub_loc)%p(i) = pcg_data(isub_loc)%z(i) + beta * pcg_data(isub_loc)%p(i)
+                lp = pcg_data(isub_loc)%lp / nrhs_use
+                do icol = 1,nrhs_use
+                   offi = (icol-1)*lp
+                   do i = 1,lp
+                      pcg_data(isub_loc)%p(offi+i) = pcg_data(isub_loc)%z(offi+i) + beta(icol) * pcg_data(isub_loc)%p(offi+i)
+                   end do
                 end do
              end do
 
-             ! Filling matrix for the Lanczos method
-             diag(iter) = diag(iter) + 1._kr/alpha
-             diag(iter+1) = beta/alpha
-             if (beta.ge.0._kr) then
-                subdiag(iter) = -sqrt(beta)/alpha
-             else
-                subdiag(iter) = 0._kr
-             end if
-
-             ! Filling matrix for the recycling
-             if (recycling) then
-                !recycling_U(iter,iter)   =  1._kr
-                !recycling_U(iter,iter+1) =  -beta
-                
-                ! Store just the diagonal of the L matrix (see Saad 2000). It has also a subdiagonal, which is 
-                ! the main diagonal with minus sign
-                recycling_L(iter)   =  1._kr/alpha 
-
-                recycling_Gtilde(iter,iter)   =  pap*(1._kr + beta)/alpha
-                recycling_Gtilde(iter+1,iter) = -1._kr/alpha
-                recycling_Gtilde(iter,iter+1) = -1._kr/alpha
-                if (iter > 1) then
-                   recycling_Gtilde(iter-1,iter) = recycling_Gtilde(iter-1,iter) * pap
-                   recycling_Gtilde(iter,iter-1) = recycling_Gtilde(iter,iter-1) * pap
+             ! Filling matrix for the Lanczos method - independently for each
+             ! right-hand side (cheap, small-size linear algebra; unlike the
+             ! batched operator/preconditioner applies, no batching needed here)
+             do icol = 1,nrhs_use
+                diag(iter,icol) = diag(iter,icol) + 1._kr/alpha(icol)
+                diag(iter+1,icol) = beta(icol)/alpha(icol)
+                if (beta(icol).ge.0._kr) then
+                   subdiag(iter,icol) = -sqrt(beta(icol))/alpha(icol)
+                else
+                   subdiag(iter,icol) = 0._kr
                 end if
+             end do
 
-                ! correct scaling of the basis
-                recycling_Gtilde(iter,:) = recycling_Gtilde(iter,:) * recycling_scaling_of_basis(iter)
-                recycling_Gtilde(:,iter) = recycling_Gtilde(:,iter) * recycling_scaling_of_basis(iter)
+             ! Filling matrix for the recycling - restricted to NRHS_USE==1
+             ! (enforced above), use column 1 directly
+             if (nrhs_use == 1) then
+                ! Filling matrix for the recycling
+                if (recycling) then
+                   !recycling_U(iter,iter)   =  1._kr
+                   !recycling_U(iter,iter+1) =  -beta
+                   
+                   ! Store just the diagonal of the L matrix (see Saad 2000). It has also a subdiagonal, which is 
+                   ! the main diagonal with minus sign
+                   recycling_L(iter)   =  1._kr/alpha(1) 
+
+                   recycling_Gtilde(iter,iter)   =  pap(1)*(1._kr + beta(1))/alpha(1)
+                   recycling_Gtilde(iter+1,iter) = -1._kr/alpha(1)
+                   recycling_Gtilde(iter,iter+1) = -1._kr/alpha(1)
+                   if (iter > 1) then
+                      recycling_Gtilde(iter-1,iter) = recycling_Gtilde(iter-1,iter) * pap(1)
+                      recycling_Gtilde(iter,iter-1) = recycling_Gtilde(iter,iter-1) * pap(1)
+                   end if
+
+                   ! correct scaling of the basis
+                   recycling_Gtilde(iter,:) = recycling_Gtilde(iter,:) * recycling_scaling_of_basis(iter)
+                   recycling_Gtilde(:,iter) = recycling_Gtilde(:,iter) * recycling_scaling_of_basis(iter)
+                end if
              end if
 
 
@@ -1437,25 +1554,44 @@
     !*************************END OF MAIN LOOP OVER ITERATIONS**************
     123   continue
 
-    ! Condition number estimation on root processor, if there are no NaNs
+    ! Condition number estimation on root processor, if there are no NaNs -
+    ! independently for each right-hand side (small, cheap eigenproblem of
+    ! size ~NW, so looping over columns here is fine)
           if (nw.gt.0) then
-             call krylov_condsparse(myid,nw,diag,nw,subdiag,nw-1, eigmin, eigmax)
-             cond = eigmax / eigmin
-             ! for sequences of linear systems
-             previous_eigmax_from_lanczos = eigmax
+             do icol = 1,nrhs_use
+                call krylov_condsparse(myid,nw,diag(:,icol),nw,subdiag(:,icol),nw-1, eigmin(icol), eigmax(icol))
+             end do
+             cond_col = eigmax / eigmin
+             ! for sequences of linear systems (used by the Chebyshev iteration only,
+             ! which stays single-RHS - take the first right-hand side's estimate)
+             previous_eigmax_from_lanczos = eigmax(1)
           else
-             cond = 1._kr
+             cond_col = 1._kr
+             eigmin = 0._kr
+             eigmax = 0._kr
+          end if
+          ! required scalar output: the worst (maximum) condition number over all RHS
+          cond = maxval(cond_col)
+          ! optional full per-RHS detail
+          if (present(cond_all)) then
+             cond_all = cond_col
           end if
           if (myid.eq.0) then
              call info(routine_name, '================================================')
              call info(routine_name, 'ESTIMATION OF CONDITION NUMBER BY LANCZOS METHOD')
-             call info(routine_name, 'Condition number cond = ',cond                   )
-             call info(routine_name, 'Minimal eigenvalue = ',eigmin                    )
-             call info(routine_name, 'Maximal eigenvalue = ',eigmax                    )
+             do icol = 1,nrhs_use
+                call info(routine_name, 'RHS index: ', icol)
+                call info(routine_name, '   Condition number cond = ',cond_col(icol))
+                if (nw.gt.0) then
+                   call info(routine_name, '   Minimal eigenvalue = ',eigmin(icol))
+                   call info(routine_name, '   Maximal eigenvalue = ',eigmax(icol))
+                end if
+             end do
              call info(routine_name, '================================================')
           end if
           deallocate(diag)
           deallocate(subdiag)
+          deallocate(eigmin, eigmax, cond_col)
 
           ! Postprocessing of solution - computing interior values
 !-----profile
@@ -1577,11 +1713,21 @@
           integer :: lsoli, lp
           integer :: ndofis, nnodis
 
+          ! number of right-hand sides batched together in this solve (the
+          ! Chebyshev recurrence coefficients ALPHA/DIAMETER/OMEGA/PSI below are
+          ! purely a function of the (shared) spectral bounds and iteration
+          ! number, so they stay scalar/shared; only the stopping criterion is
+          ! evaluated independently per right-hand side)
+          integer :: nrhs_use, icol, offi
+
           ! Chebyshev vars
-          real(kr) :: normrhs, normrhs2, normrhs2_loc, normrhs2_sub
-          real(kr) :: normres, normres0, normres2, normres2_loc, normres2_sub
+          real(kr) :: normrhs2_loc_s, normrhs2_sub
+          real(kr) :: normres2_loc_s, normres2_sub
+          real(kr),allocatable :: normrhs(:), normrhs2(:), normrhs2_loc(:)
+          real(kr),allocatable :: normres(:), normres0(:), normres2(:), normres2_loc(:)
           real(kr) :: alpha, diameter, omega, psi
-          real(kr) :: relres, lastres
+          real(kr),allocatable :: relres(:)
+          real(kr) :: lastres
 
           ! MPI vars
           integer :: ierr
@@ -1638,23 +1784,36 @@
 
           ! prepare data and memory for the Chebyshev iteration
           call levels_get_number_of_subdomains(ilevel,nsub,nsub_loc)
+          call levels_get_nrhs(ilevel,nrhs_use)
+
+          ! Krylov-subspace recycling is not generalized to independent
+          ! per-RHS bases here either (see KRYLOV_BDDCPCG) - refuse rather
+          ! than silently compute something wrong.
+          if (recycling .and. nrhs_use.gt.1) then
+             call error(routine_name,'Krylov-subspace recycling is not yet supported together with NRHS > 1.')
+          end if
+
+          allocate(normrhs(nrhs_use), normrhs2(nrhs_use), normrhs2_loc(nrhs_use))
+          allocate(normres(nrhs_use), normres0(nrhs_use), normres2(nrhs_use), normres2_loc(nrhs_use))
+          allocate(relres(nrhs_use))
+
           lcommon_krylov_data = nsub_loc
           allocate(common_krylov_data(lcommon_krylov_data))
           lpcg_data = nsub_loc
           allocate(pcg_data(lpcg_data))
           do isub_loc = 1,nsub_loc
              call levels_dd_get_interface_size(ilevel,isub_loc, ndofis, nnodis)
-             pcg_data(isub_loc)%lsoli = ndofis
+             pcg_data(isub_loc)%lsoli = ndofis*nrhs_use
              allocate(pcg_data(isub_loc)%soli(pcg_data(isub_loc)%lsoli))
-             pcg_data(isub_loc)%lrhsi = ndofis
+             pcg_data(isub_loc)%lrhsi = ndofis*nrhs_use
              allocate(pcg_data(isub_loc)%rhsi(pcg_data(isub_loc)%lrhsi))
-             pcg_data(isub_loc)%lresi = ndofis
+             pcg_data(isub_loc)%lresi = ndofis*nrhs_use
              allocate(pcg_data(isub_loc)%resi(pcg_data(isub_loc)%lresi))
-             pcg_data(isub_loc)%lap   = ndofis
+             pcg_data(isub_loc)%lap   = ndofis*nrhs_use
              allocate(pcg_data(isub_loc)%ap(pcg_data(isub_loc)%lap))
-             pcg_data(isub_loc)%lp    = ndofis
+             pcg_data(isub_loc)%lp    = ndofis*nrhs_use
              allocate(pcg_data(isub_loc)%p(pcg_data(isub_loc)%lp))
-             pcg_data(isub_loc)%lz    = ndofis
+             pcg_data(isub_loc)%lz    = ndofis*nrhs_use
              allocate(pcg_data(isub_loc)%z(pcg_data(isub_loc)%lz))
           end do
 
@@ -1689,28 +1848,38 @@
                 allocate(recycling_scaling_of_basis(lrecycling_scaling_of_basis))
 
                 ! prepare arrays to default value
+                ! (third dimension is the RHS column; this method does not
+                ! support batched multi-RHS yet, so it is always 1)
                 do isub_loc = 1,nsub_loc
                    call levels_dd_get_interface_size(ilevel,isub_loc, ndofis, nnodis)
 
                    ! matrix of deflation basis V
                    recycling_basis(isub_loc)%lv1 = ndofis
                    recycling_basis(isub_loc)%lv2 = max_number_of_stored_vectors
-                   allocate(recycling_basis(isub_loc)%v(recycling_basis(isub_loc)%lv1,recycling_basis(isub_loc)%lv2))
+                   recycling_basis(isub_loc)%lv3 = nrhs_use
+                   allocate(recycling_basis(isub_loc)%v(recycling_basis(isub_loc)%lv1,recycling_basis(isub_loc)%lv2,&
+                                                        recycling_basis(isub_loc)%lv3))
                    ! matrix of deflation basis W = A*V
                    recycling_basis(isub_loc)%lw1 = ndofis
                    recycling_basis(isub_loc)%lw2 = max_number_of_stored_vectors
-                   allocate(recycling_basis(isub_loc)%w(recycling_basis(isub_loc)%lw1,recycling_basis(isub_loc)%lw2))
+                   recycling_basis(isub_loc)%lw3 = nrhs_use
+                   allocate(recycling_basis(isub_loc)%w(recycling_basis(isub_loc)%lw1,recycling_basis(isub_loc)%lw2,&
+                                                        recycling_basis(isub_loc)%lw3))
 
                    ! buffer matrix of search directions p
                    recycling_basis(isub_loc)%lp_buffer1 = ndofis
                    recycling_basis(isub_loc)%lp_buffer2 = max_number_of_stored_vectors
+                   recycling_basis(isub_loc)%lp_buffer3 = nrhs_use
                    allocate(recycling_basis(isub_loc)%p_buffer(recycling_basis(isub_loc)%lp_buffer1,&
-                                                               recycling_basis(isub_loc)%lp_buffer2))
+                                                               recycling_basis(isub_loc)%lp_buffer2,&
+                                                               recycling_basis(isub_loc)%lp_buffer3))
                    ! buffer matrix of vectors A*p
                    recycling_basis(isub_loc)%lap_buffer1 = ndofis
                    recycling_basis(isub_loc)%lap_buffer2 = max_number_of_stored_vectors
+                   recycling_basis(isub_loc)%lap_buffer3 = nrhs_use
                    allocate(recycling_basis(isub_loc)%ap_buffer(recycling_basis(isub_loc)%lap_buffer1,&
-                                                                recycling_basis(isub_loc)%lap_buffer2))
+                                                                recycling_basis(isub_loc)%lap_buffer2,&
+                                                                recycling_basis(isub_loc)%lap_buffer3))
                 end do
 
                 is_recycling_prepared = .true.
@@ -1732,7 +1901,7 @@
              call levels_prepare_interface_initial_data(isub_loc,pcg_data(isub_loc)%soli,pcg_data(isub_loc)%lsoli,&
                                                                  pcg_data(isub_loc)%resi,pcg_data(isub_loc)%lresi)
              ! fix boundary conditions in residual to zero
-             call levels_dd_fix_bc_interface_dual(ilevel,isub_loc,pcg_data(isub_loc)%resi,pcg_data(isub_loc)%lresi)
+             call levels_dd_fix_bc_interface_dual(ilevel,isub_loc,pcg_data(isub_loc)%resi,pcg_data(isub_loc)%lresi,nrhs_use)
           end do
 
           ! store the initial right-hand side in a separate array
@@ -1747,15 +1916,22 @@
              call time_start
           end if
 !-----profile
-          normrhs2_loc = 0._kr
-          do isub_loc = 1,nsub_loc
-             call levels_dd_dotprod_local(ilevel,isub_loc,pcg_data(isub_loc)%resi,pcg_data(isub_loc)%lresi, &
-                                          pcg_data(isub_loc)%resi,pcg_data(isub_loc)%lresi, &
-                                          normrhs2_sub)
-             normrhs2_loc = normrhs2_loc + normrhs2_sub
+          do icol = 1,nrhs_use
+             normrhs2_loc_s = 0._kr
+             do isub_loc = 1,nsub_loc
+                offi = (icol-1)*(pcg_data(isub_loc)%lresi/nrhs_use)
+                call levels_dd_dotprod_local(ilevel,isub_loc,&
+                                             pcg_data(isub_loc)%resi(offi+1:offi+pcg_data(isub_loc)%lresi/nrhs_use),&
+                                             pcg_data(isub_loc)%lresi/nrhs_use, &
+                                             pcg_data(isub_loc)%resi(offi+1:offi+pcg_data(isub_loc)%lresi/nrhs_use),&
+                                             pcg_data(isub_loc)%lresi/nrhs_use, &
+                                             normrhs2_sub)
+                normrhs2_loc_s = normrhs2_loc_s + normrhs2_sub
+             end do
+             normrhs2_loc(icol) = normrhs2_loc_s
           end do
     !***************************************************************PARALLEL
-          call MPI_ALLREDUCE(normrhs2_loc,normrhs2, 1, MPI_DOUBLE_PRECISION,&
+          call MPI_ALLREDUCE(normrhs2_loc,normrhs2, nrhs_use, MPI_DOUBLE_PRECISION,&
                              MPI_SUM, comm_all, ierr) 
     !***************************************************************PARALLEL
 !-----profile
@@ -1769,12 +1945,12 @@
           normrhs = sqrt(normrhs2)
           if (debug) then
              if (myid.eq.0) then
-                call info(routine_name,'Norm of the right-hand side =',normrhs)
+                call info(routine_name,'Max norm of the right-hand side over all RHS =',maxval(normrhs))
              end if
           end if
 
           ! Check of zero right-hand side => all zero solution
-          if (normrhs.eq.0.0D0) then
+          if (all(normrhs.eq.0.0D0)) then
              if (myid.eq.0) then
                 call warning(routine_name,'initial right-hand side zero => zero solution')
              end if
@@ -1810,7 +1986,7 @@
 
           do isub_loc = 1,nsub_loc
              ! fix boundary conditions in residual to zero
-             call levels_dd_fix_bc_interface_dual(ilevel,isub_loc,pcg_data(isub_loc)%ap,pcg_data(isub_loc)%lap)
+             call levels_dd_fix_bc_interface_dual(ilevel,isub_loc,pcg_data(isub_loc)%ap,pcg_data(isub_loc)%lap,nrhs_use)
           end do
 
           ! update residual
@@ -1829,15 +2005,22 @@
              call time_start
           end if
     !-----profile
-          normres2_loc = 0._kr
-          do isub_loc = 1,nsub_loc
-             call levels_dd_dotprod_local(ilevel,isub_loc,pcg_data(isub_loc)%resi,pcg_data(isub_loc)%lresi, &
-                                          pcg_data(isub_loc)%resi,pcg_data(isub_loc)%lresi, &
-                                          normres2_sub)
-             normres2_loc = normres2_loc + normres2_sub
+          do icol = 1,nrhs_use
+             normres2_loc_s = 0._kr
+             do isub_loc = 1,nsub_loc
+                offi = (icol-1)*(pcg_data(isub_loc)%lresi/nrhs_use)
+                call levels_dd_dotprod_local(ilevel,isub_loc,&
+                                             pcg_data(isub_loc)%resi(offi+1:offi+pcg_data(isub_loc)%lresi/nrhs_use),&
+                                             pcg_data(isub_loc)%lresi/nrhs_use, &
+                                             pcg_data(isub_loc)%resi(offi+1:offi+pcg_data(isub_loc)%lresi/nrhs_use),&
+                                             pcg_data(isub_loc)%lresi/nrhs_use, &
+                                             normres2_sub)
+                normres2_loc_s = normres2_loc_s + normres2_sub
+             end do
+             normres2_loc(icol) = normres2_loc_s
           end do
     !***************************************************************PARALLEL
-          call MPI_ALLREDUCE(normres2_loc,normres2, 1, MPI_DOUBLE_PRECISION,&
+          call MPI_ALLREDUCE(normres2_loc,normres2, nrhs_use, MPI_DOUBLE_PRECISION,&
                              MPI_SUM, comm_all, ierr) 
     !***************************************************************PARALLEL
     !-----profile
@@ -1851,12 +2034,12 @@
           normres0 = sqrt(normres2)
           if (debug) then
              if (myid.eq.0) then
-                call info(routine_name,'Norm of the initial residual =',normres0)
+                call info(routine_name,'Max norm of the initial residual over all RHS =',maxval(normres0))
              end if
           end if
 
           ! Check of zero right-hand side => all zero solution
-          if (normres0.eq.0.0D0) then
+          if (all(normres0.eq.0.0D0)) then
              if (myid.eq.0) then
                 call warning(routine_name,'initial residual zero => initial solution exact')
              end if
@@ -1881,8 +2064,8 @@
                    do jbasis = 1,nactive_cols_recycling_basis
                       do isub_loc = 1,nsub_loc
                          call levels_dd_dotprod_local(ilevel,isub_loc,&
-                                                      recycling_basis(isub_loc)%v(:,ibasis),recycling_basis(isub_loc)%lv1, &
-                                                      recycling_basis(isub_loc)%w(:,jbasis),recycling_basis(isub_loc)%lw1, &
+                                                      recycling_basis(isub_loc)%v(:,ibasis,1),recycling_basis(isub_loc)%lv1, &
+                                                      recycling_basis(isub_loc)%w(:,jbasis,1),recycling_basis(isub_loc)%lw1, &
                                                       vtw_sub)
                          vtw_loc(ibasis,jbasis) = vtw_loc(ibasis,jbasis) + vtw_sub
                       end do
@@ -2088,7 +2271,7 @@
              normres = sqrt(normres2)
              if (debug) then
                 if (myid.eq.0) then
-                   call info(routine_name,'Norm of the first residual =',normres)
+                   call info(routine_name,'Norm of the first residual =',normres(1))
                 end if
              end if
 
@@ -2105,7 +2288,7 @@
              ! compute it as relative residual with respect to initial residual
              relres = normres/normres0
           end if
-          if (relres.lt.tol) then
+          if (all(relres.lt.tol)) then
              iter = 0
              if (myid.eq.0) then
                 call info(routine_name,'Number of PCG iterations:',iter)
@@ -2164,8 +2347,8 @@
                 do jbasis = 1,nactive_cols_recycling_basis
                    do isub_loc = 1,nsub_loc
                       call levels_dd_dotprod_local(ilevel,isub_loc,&
-                                                   recycling_basis(isub_loc)%v(:,ibasis),recycling_basis(isub_loc)%lv1, &
-                                                   recycling_basis(isub_loc)%v(:,jbasis),recycling_basis(isub_loc)%lv1, &
+                                                   recycling_basis(isub_loc)%v(:,ibasis,1),recycling_basis(isub_loc)%lv1, &
+                                                   recycling_basis(isub_loc)%v(:,jbasis,1),recycling_basis(isub_loc)%lv1, &
                                                    vtv_sub)
                       vtv_loc(ibasis,jbasis) = vtv_loc(ibasis,jbasis) + vtv_sub
                    end do
@@ -2229,7 +2412,7 @@
              end if
 
              ! check convergence
-             if (relres.lt.tol) then
+             if (all(relres.lt.tol)) then
                 num_iter = iter - 1
                 if (myid.eq.0) then
                    call info(routine_name,'Number of Chebyshev iterations:',num_iter)
@@ -2251,7 +2434,7 @@
              end if
 
              ! Check of decreasing of residual
-             if (relres.lt.lastres) then
+             if (maxval(relres).lt.lastres) then
                 ndecr = 0
              else
                 ndecr = ndecr + 1
@@ -2265,7 +2448,7 @@
                    exit
                 end if
              end if
-             lastres = relres
+             lastres = maxval(relres)
 
              ! Correction of solution vector SOLI
              ! u   = u   + alpha*p
@@ -2309,7 +2492,7 @@
 
              ! fix boundary conditions in residual to zero
              do isub_loc = 1,nsub_loc
-                call levels_dd_fix_bc_interface_dual(ilevel,isub_loc,pcg_data(isub_loc)%ap,pcg_data(isub_loc)%lap)
+                call levels_dd_fix_bc_interface_dual(ilevel,isub_loc,pcg_data(isub_loc)%ap,pcg_data(isub_loc)%lap,nrhs_use)
              end do
 
              ! Computing the new residual vector RES
@@ -2340,17 +2523,23 @@
                 call time_start
              end if
     !-----profile
-             normres2_loc = 0._kr
-             do isub_loc = 1,nsub_loc
-                call levels_dd_dotprod_local(ilevel,isub_loc, &
-                                             pcg_data(isub_loc)%resi,pcg_data(isub_loc)%lresi, &
-                                             pcg_data(isub_loc)%resi,pcg_data(isub_loc)%lresi, &
-                                             normres2_sub)
-                normres2_loc = normres2_loc + normres2_sub
+             do icol = 1,nrhs_use
+                normres2_loc_s = 0._kr
+                do isub_loc = 1,nsub_loc
+                   offi = (icol-1)*(pcg_data(isub_loc)%lresi/nrhs_use)
+                   call levels_dd_dotprod_local(ilevel,isub_loc, &
+                                                pcg_data(isub_loc)%resi(offi+1:offi+pcg_data(isub_loc)%lresi/nrhs_use), &
+                                                pcg_data(isub_loc)%lresi/nrhs_use, &
+                                                pcg_data(isub_loc)%resi(offi+1:offi+pcg_data(isub_loc)%lresi/nrhs_use), &
+                                                pcg_data(isub_loc)%lresi/nrhs_use, &
+                                                normres2_sub)
+                   normres2_loc_s = normres2_loc_s + normres2_sub
+                end do
+                normres2_loc(icol) = normres2_loc_s
              end do
     !***************************************************************PARALLEL
-             call MPI_ALLREDUCE(normres2_loc,normres2, 1, MPI_DOUBLE_PRECISION, &
-                                MPI_SUM, comm_all, ierr) 
+             call MPI_ALLREDUCE(normres2_loc,normres2, nrhs_use, MPI_DOUBLE_PRECISION, &
+                                MPI_SUM, comm_all, ierr)
     !***************************************************************PARALLEL
     !-----profile
              if (profile) then
@@ -2363,7 +2552,7 @@
              normres = sqrt(normres2)
              if (debug) then
                 if (myid.eq.0) then
-                   call info(routine_name,'normres =',normres)
+                   call info(routine_name,'normres =',maxval(normres))
                 end if
              end if
 
@@ -2377,7 +2566,7 @@
              end if
              if (myid.eq.0) then
                 call info (routine_name, 'iteration: ',iter)
-                call info (routine_name, '          relative residual: ',relres)
+                call info (routine_name, '          max relative residual: ',maxval(relres))
              end if
 
     ! Action of the preconditioner M on residual vector RES 
@@ -2546,15 +2735,27 @@
           integer :: ndofis, nnodis
           integer :: lsoli, lp
 
-          ! BICGSTAB vars
-          real(kr) :: normrhs, normres2, normres, normres2_loc, normres2_sub
-          real(kr) :: tt, tt_loc, tt_sub
-          real(kr) :: ts, ts_loc, ts_sub
-          real(kr) :: vrstab, vrstab_loc, vrstab_sub
-          real(kr) :: rho, rhoold, rho_loc, rho_sub
-          real(kr) :: alpha, beta
-          real(kr) :: omega
-          real(kr) :: relres, lastres
+          ! number of right-hand sides batched together in this solve, and the
+          ! per-RHS-column index/offset used throughout (see KRYLOV_BDDCPCG)
+          integer :: nrhs_use, icol, offi
+
+          ! BICGSTAB vars - one entry per right-hand side column (batched, no
+          ! cross-column coupling: independent BiCGSTAB recurrences, only the
+          ! expensive operator/preconditioner applies are batched)
+          real(kr) :: normres2_sub
+          real(kr) :: tt_sub
+          real(kr) :: ts_sub
+          real(kr) :: vrstab_sub
+          real(kr) :: rho_sub
+          real(kr),allocatable :: normrhs(:), normres2(:), normres(:), normres2_loc(:)
+          real(kr),allocatable :: tt(:), tt_loc(:)
+          real(kr),allocatable :: ts(:), ts_loc(:)
+          real(kr),allocatable :: vrstab(:), vrstab_loc(:)
+          real(kr),allocatable :: rho(:), rhoold(:), rho_loc(:)
+          real(kr),allocatable :: alpha(:), beta(:)
+          real(kr),allocatable :: omega(:)
+          real(kr),allocatable :: relres(:)
+          real(kr) :: lastres
 
           ! MPI vars
           integer :: ierr
@@ -2575,6 +2776,18 @@
           ! find number of subdomains
           call levels_get_number_of_subdomains(ilevel,nsub,nsub_loc)
 
+          ! find number of right-hand sides batched together in this solve
+          call levels_get_nrhs(ilevel,nrhs_use)
+
+          allocate(normrhs(nrhs_use), normres2(nrhs_use), normres(nrhs_use), normres2_loc(nrhs_use))
+          allocate(tt(nrhs_use), tt_loc(nrhs_use))
+          allocate(ts(nrhs_use), ts_loc(nrhs_use))
+          allocate(vrstab(nrhs_use), vrstab_loc(nrhs_use))
+          allocate(rho(nrhs_use), rhoold(nrhs_use), rho_loc(nrhs_use))
+          allocate(alpha(nrhs_use), beta(nrhs_use))
+          allocate(omega(nrhs_use))
+          allocate(relres(nrhs_use))
+
           ! prepare data and memory for BICGSTAB
           lcommon_krylov_data = nsub_loc
           allocate(common_krylov_data(lcommon_krylov_data))
@@ -2582,23 +2795,23 @@
           allocate(bicgstab_data(lbicgstab_data))
           do isub_loc = 1,nsub_loc
              call levels_dd_get_interface_size(ilevel,isub_loc, ndofis, nnodis)
-             bicgstab_data(isub_loc)%lsoli = ndofis
+             bicgstab_data(isub_loc)%lsoli = ndofis*nrhs_use
              allocate(bicgstab_data(isub_loc)%soli(bicgstab_data(isub_loc)%lsoli))
-             bicgstab_data(isub_loc)%lresi = ndofis
+             bicgstab_data(isub_loc)%lresi = ndofis*nrhs_use
              allocate(bicgstab_data(isub_loc)%resi(bicgstab_data(isub_loc)%lresi))
-             bicgstab_data(isub_loc)%lresistab = ndofis
+             bicgstab_data(isub_loc)%lresistab = ndofis*nrhs_use
              allocate(bicgstab_data(isub_loc)%resistab(bicgstab_data(isub_loc)%lresistab))
-             bicgstab_data(isub_loc)%lv = ndofis
+             bicgstab_data(isub_loc)%lv = ndofis*nrhs_use
              allocate(bicgstab_data(isub_loc)%v(bicgstab_data(isub_loc)%lv))
-             bicgstab_data(isub_loc)%lp    = ndofis
+             bicgstab_data(isub_loc)%lp    = ndofis*nrhs_use
              allocate(bicgstab_data(isub_loc)%p(bicgstab_data(isub_loc)%lp))
-             bicgstab_data(isub_loc)%ly    = ndofis
+             bicgstab_data(isub_loc)%ly    = ndofis*nrhs_use
              allocate(bicgstab_data(isub_loc)%y(bicgstab_data(isub_loc)%ly))
-             bicgstab_data(isub_loc)%lz    = ndofis
+             bicgstab_data(isub_loc)%lz    = ndofis*nrhs_use
              allocate(bicgstab_data(isub_loc)%z(bicgstab_data(isub_loc)%lz))
-             bicgstab_data(isub_loc)%ls    = ndofis
+             bicgstab_data(isub_loc)%ls    = ndofis*nrhs_use
              allocate(bicgstab_data(isub_loc)%s(bicgstab_data(isub_loc)%ls))
-             bicgstab_data(isub_loc)%lt    = ndofis
+             bicgstab_data(isub_loc)%lt    = ndofis*nrhs_use
              allocate(bicgstab_data(isub_loc)%t(bicgstab_data(isub_loc)%lt))
           end do
 
@@ -2607,7 +2820,8 @@
              call levels_prepare_interface_initial_data(isub_loc,bicgstab_data(isub_loc)%soli,bicgstab_data(isub_loc)%lsoli,&
                                                                  bicgstab_data(isub_loc)%resi,bicgstab_data(isub_loc)%lresi)
              ! fix boundary conditions in residual to zero
-             call levels_dd_fix_bc_interface_dual(ilevel,isub_loc,bicgstab_data(isub_loc)%resi,bicgstab_data(isub_loc)%lresi)
+             call levels_dd_fix_bc_interface_dual(ilevel,isub_loc,bicgstab_data(isub_loc)%resi,bicgstab_data(isub_loc)%lresi,&
+                                                   nrhs_use)
           end do
 
           ! get initial residual
@@ -2631,34 +2845,42 @@
           end do
           ! fix boundary conditions in residual to zero
           do isub_loc = 1,nsub_loc
-             call levels_dd_fix_bc_interface_dual(ilevel,isub_loc,bicgstab_data(isub_loc)%resi,bicgstab_data(isub_loc)%lresi)
+             call levels_dd_fix_bc_interface_dual(ilevel,isub_loc,bicgstab_data(isub_loc)%resi,bicgstab_data(isub_loc)%lresi,&
+                                                   nrhs_use)
           end do
 
           ! compute norm of right-hand side
           normres2_loc = 0._kr
-          do isub_loc = 1,nsub_loc
-             call levels_dd_dotprod_local(ilevel,isub_loc,bicgstab_data(isub_loc)%resi,bicgstab_data(isub_loc)%lresi, &
-                                          bicgstab_data(isub_loc)%resi,bicgstab_data(isub_loc)%lresi, &
-                                          normres2_sub)
-             normres2_loc = normres2_loc + normres2_sub
+          do icol = 1,nrhs_use
+             normres2_loc(icol) = 0._kr
+             do isub_loc = 1,nsub_loc
+                offi = (icol-1)*(bicgstab_data(isub_loc)%lresi/nrhs_use)
+                call levels_dd_dotprod_local(ilevel,isub_loc,&
+                                             bicgstab_data(isub_loc)%resi(offi+1:offi+bicgstab_data(isub_loc)%lresi/nrhs_use),&
+                                             bicgstab_data(isub_loc)%lresi/nrhs_use, &
+                                             bicgstab_data(isub_loc)%resi(offi+1:offi+bicgstab_data(isub_loc)%lresi/nrhs_use),&
+                                             bicgstab_data(isub_loc)%lresi/nrhs_use, &
+                                             normres2_sub)
+                normres2_loc(icol) = normres2_loc(icol) + normres2_sub
+             end do
           end do
     !***************************************************************PARALLEL
-          call MPI_ALLREDUCE(normres2_loc,normres2, 1, MPI_DOUBLE_PRECISION,&
-                             MPI_SUM, comm_all, ierr) 
+          call MPI_ALLREDUCE(normres2_loc,normres2, nrhs_use, MPI_DOUBLE_PRECISION,&
+                             MPI_SUM, comm_all, ierr)
     !***************************************************************PARALLEL
           normrhs = sqrt(normres2)
           if (debug) then
              if (myid.eq.0) then
-                call info(routine_name,'Norm of the right-hand side =',normrhs)
+                call info(routine_name,'Norm of the right-hand side =',maxval(normrhs))
              end if
           end if
 
           ! Check of zero right-hand side => all zero solution
-          if (normrhs.eq.0.0D0) then
+          if (all(normrhs.eq.0.0D0)) then
              if (myid.eq.0) then
                 call warning(routine_name,'initial residual zero => initial solution exact')
              end if
-             return 
+             return
           end if
 
           ! BICGSTAB initialization
@@ -2691,36 +2913,45 @@
 
              ! Scalar product of vectors of res and resstab
              ! rho = res*resstab
-             rho_loc = 0._kr
-             do isub_loc = 1,nsub_loc
-                call levels_dd_dotprod_local(ilevel,isub_loc,bicgstab_data(isub_loc)%resi,bicgstab_data(isub_loc)%lresi, &
-                                             bicgstab_data(isub_loc)%resistab,bicgstab_data(isub_loc)%lresistab, &
-                                             rho_sub)
-                rho_loc = rho_loc + rho_sub
+             do icol = 1,nrhs_use
+                rho_loc(icol) = 0._kr
+                do isub_loc = 1,nsub_loc
+                   offi = (icol-1)*(bicgstab_data(isub_loc)%lresi/nrhs_use)
+                   call levels_dd_dotprod_local(ilevel,isub_loc,&
+                                   bicgstab_data(isub_loc)%resi(offi+1:offi+bicgstab_data(isub_loc)%lresi/nrhs_use), &
+                                   bicgstab_data(isub_loc)%lresi/nrhs_use, &
+                                   bicgstab_data(isub_loc)%resistab(offi+1:offi+bicgstab_data(isub_loc)%lresistab/nrhs_use), &
+                                   bicgstab_data(isub_loc)%lresistab/nrhs_use, &
+                                   rho_sub)
+                   rho_loc(icol) = rho_loc(icol) + rho_sub
+                end do
              end do
     !***************************************************************PARALLEL
-             call MPI_ALLREDUCE(rho_loc,rho, 1, MPI_DOUBLE_PRECISION,&
-                                MPI_SUM, comm_all, ierr) 
+             call MPI_ALLREDUCE(rho_loc,rho, nrhs_use, MPI_DOUBLE_PRECISION,&
+                                MPI_SUM, comm_all, ierr)
     !***************************************************************PARALLEL
              if (debug) then
                 if (myid.eq.0) then
-                   call info(routine_name,'rho =',rho)
+                   call info(routine_name,'rho =',maxval(rho))
                 end if
              end if
 
              beta = rho*alpha/(rhoold*omega)
              if (debug) then
                 if (myid.eq.0) then
-                   call info(routine_name,'beta =',beta)
+                   call info(routine_name,'beta =',maxval(beta))
                 end if
              end if
 
              !p = res + beta*(p - omega*v)
              do isub_loc = 1,nsub_loc
-                lp = bicgstab_data(isub_loc)%lp
-                do i = 1,lp
-                   bicgstab_data(isub_loc)%p(i) = bicgstab_data(isub_loc)%resi(i) &
-                                                + beta * (bicgstab_data(isub_loc)%p(i) - omega * bicgstab_data(isub_loc)%v(i))
+                lp = bicgstab_data(isub_loc)%lp/nrhs_use
+                do icol = 1,nrhs_use
+                   offi = (icol-1)*lp
+                   do i = 1,lp
+                      bicgstab_data(isub_loc)%p(offi+i) = bicgstab_data(isub_loc)%resi(offi+i) &
+                           + beta(icol) * (bicgstab_data(isub_loc)%p(offi+i) - omega(icol) * bicgstab_data(isub_loc)%v(offi+i))
+                   end do
                 end do
              end do
 
@@ -2758,27 +2989,33 @@
 
              ! Scalar product of vectors of v and resstab
              ! vrstab = v*resstab
-             vrstab_loc = 0._kr
-             do isub_loc = 1,nsub_loc
-                call levels_dd_dotprod_local(ilevel,isub_loc,bicgstab_data(isub_loc)%v,bicgstab_data(isub_loc)%lv, &
-                                             bicgstab_data(isub_loc)%resistab,bicgstab_data(isub_loc)%lresistab, &
-                                             vrstab_sub)
-                vrstab_loc = vrstab_loc + vrstab_sub
+             do icol = 1,nrhs_use
+                vrstab_loc(icol) = 0._kr
+                do isub_loc = 1,nsub_loc
+                   offi = (icol-1)*(bicgstab_data(isub_loc)%lv/nrhs_use)
+                   call levels_dd_dotprod_local(ilevel,isub_loc,&
+                                   bicgstab_data(isub_loc)%v(offi+1:offi+bicgstab_data(isub_loc)%lv/nrhs_use), &
+                                   bicgstab_data(isub_loc)%lv/nrhs_use, &
+                                   bicgstab_data(isub_loc)%resistab(offi+1:offi+bicgstab_data(isub_loc)%lresistab/nrhs_use), &
+                                   bicgstab_data(isub_loc)%lresistab/nrhs_use, &
+                                   vrstab_sub)
+                   vrstab_loc(icol) = vrstab_loc(icol) + vrstab_sub
+                end do
              end do
     !***************************************************************PARALLEL
-             call MPI_ALLREDUCE(vrstab_loc,vrstab, 1, MPI_DOUBLE_PRECISION,&
-                                MPI_SUM, comm_all, ierr) 
+             call MPI_ALLREDUCE(vrstab_loc,vrstab, nrhs_use, MPI_DOUBLE_PRECISION,&
+                                MPI_SUM, comm_all, ierr)
     !***************************************************************PARALLEL
              if (debug) then
                 if (myid.eq.0) then
-                   call info(routine_name,'vrstab =',vrstab)
+                   call info(routine_name,'vrstab =',maxval(vrstab))
                 end if
              end if
 
              alpha = rho/vrstab
              if (debug) then
                 if (myid.eq.0) then
-                   call info(routine_name,'alpha =',alpha)
+                   call info(routine_name,'alpha =',maxval(alpha))
                 end if
              end if
 
@@ -2786,32 +3023,40 @@
              ! soli = soli + alpha * y
              ! s = res - alpha*v
              do isub_loc = 1,nsub_loc
-                lsoli = bicgstab_data(isub_loc)%lsoli
-                do i = 1,lsoli
-                   bicgstab_data(isub_loc)%soli(i) = bicgstab_data(isub_loc)%soli(i) &
-                                                   + alpha * bicgstab_data(isub_loc)%y(i) 
-                   bicgstab_data(isub_loc)%s(i) = bicgstab_data(isub_loc)%resi(i) &
-                                                - alpha * bicgstab_data(isub_loc)%v(i)
+                lsoli = bicgstab_data(isub_loc)%lsoli/nrhs_use
+                do icol = 1,nrhs_use
+                   offi = (icol-1)*lsoli
+                   do i = 1,lsoli
+                      bicgstab_data(isub_loc)%soli(offi+i) = bicgstab_data(isub_loc)%soli(offi+i) &
+                                                      + alpha(icol) * bicgstab_data(isub_loc)%y(offi+i)
+                      bicgstab_data(isub_loc)%s(offi+i) = bicgstab_data(isub_loc)%resi(offi+i) &
+                                                   - alpha(icol) * bicgstab_data(isub_loc)%v(offi+i)
+                   end do
                 end do
              end do
-             ! determine norm of residual 
+             ! determine norm of residual
              ! normres = ||resi||
-             normres2_loc = 0._kr
-             do isub_loc = 1,nsub_loc
-                call levels_dd_dotprod_local(ilevel,isub_loc, &
-                                             bicgstab_data(isub_loc)%s,bicgstab_data(isub_loc)%ls, &
-                                             bicgstab_data(isub_loc)%s,bicgstab_data(isub_loc)%ls, &
-                                             normres2_sub)
-                normres2_loc = normres2_loc + normres2_sub
+             do icol = 1,nrhs_use
+                normres2_loc(icol) = 0._kr
+                do isub_loc = 1,nsub_loc
+                   offi = (icol-1)*(bicgstab_data(isub_loc)%ls/nrhs_use)
+                   call levels_dd_dotprod_local(ilevel,isub_loc, &
+                                   bicgstab_data(isub_loc)%s(offi+1:offi+bicgstab_data(isub_loc)%ls/nrhs_use), &
+                                   bicgstab_data(isub_loc)%ls/nrhs_use, &
+                                   bicgstab_data(isub_loc)%s(offi+1:offi+bicgstab_data(isub_loc)%ls/nrhs_use), &
+                                   bicgstab_data(isub_loc)%ls/nrhs_use, &
+                                   normres2_sub)
+                   normres2_loc(icol) = normres2_loc(icol) + normres2_sub
+                end do
              end do
     !***************************************************************PARALLEL
-             call MPI_ALLREDUCE(normres2_loc,normres2, 1, MPI_DOUBLE_PRECISION, &
-                                MPI_SUM, comm_all, ierr) 
+             call MPI_ALLREDUCE(normres2_loc,normres2, nrhs_use, MPI_DOUBLE_PRECISION, &
+                                MPI_SUM, comm_all, ierr)
     !***************************************************************PARALLEL
              normres = sqrt(normres2)
              if (debug) then
                 if (myid.eq.0) then
-                   call info(routine_name,'normres half =',normres)
+                   call info(routine_name,'normres half =',maxval(normres))
                 end if
              end if
 
@@ -2821,12 +3066,12 @@
     ! Print residual to screen
              if (myid.eq.0) then
                 call info (routine_name, 'iteration: ',dble(iter-0.5) )
-                call info (routine_name, '          relative residual: ',relres)
+                call info (routine_name, '          relative residual: ',maxval(relres))
              end if
 
     ! Check convergence in the half step
     !  relres < tol
-             if (relres.lt.tol) then
+             if (all(relres.lt.tol)) then
                 if (myid.eq.0) then
                    call info (routine_name, 'Number of BICGSTAB iterations: ',dble(iter-0.5) )
                 end if
@@ -2836,7 +3081,7 @@
              end if
 
              ! Check of decreasing of residual
-             if (relres.lt.lastres) then
+             if (maxval(relres).lt.lastres) then
                 ndecr = 0
              else
                 ndecr = ndecr + 1
@@ -2849,7 +3094,7 @@
                    exit
                 end if
              end if
-             lastres = relres
+             lastres = maxval(relres)
 
              ! Action of preconditioner M on vector S 
              ! z = M*s
@@ -2885,41 +3130,53 @@
 
              ! Scalar product of vectors s and t
              ! ts = s * t
-             ts_loc = 0._kr
-             do isub_loc = 1,nsub_loc
-                call levels_dd_dotprod_local(ilevel,isub_loc,bicgstab_data(isub_loc)%s,bicgstab_data(isub_loc)%ls, &
-                                             bicgstab_data(isub_loc)%t,bicgstab_data(isub_loc)%lt, &
-                                             ts_sub)
-                ts_loc = ts_loc + ts_sub
+             do icol = 1,nrhs_use
+                ts_loc(icol) = 0._kr
+                do isub_loc = 1,nsub_loc
+                   offi = (icol-1)*(bicgstab_data(isub_loc)%ls/nrhs_use)
+                   call levels_dd_dotprod_local(ilevel,isub_loc,&
+                                   bicgstab_data(isub_loc)%s(offi+1:offi+bicgstab_data(isub_loc)%ls/nrhs_use), &
+                                   bicgstab_data(isub_loc)%ls/nrhs_use, &
+                                   bicgstab_data(isub_loc)%t(offi+1:offi+bicgstab_data(isub_loc)%lt/nrhs_use), &
+                                   bicgstab_data(isub_loc)%lt/nrhs_use, &
+                                   ts_sub)
+                   ts_loc(icol) = ts_loc(icol) + ts_sub
+                end do
              end do
     !***************************************************************PARALLEL
-             call MPI_ALLREDUCE(ts_loc,ts, 1, MPI_DOUBLE_PRECISION,&
-                                MPI_SUM, comm_all, ierr) 
+             call MPI_ALLREDUCE(ts_loc,ts, nrhs_use, MPI_DOUBLE_PRECISION,&
+                                MPI_SUM, comm_all, ierr)
     !***************************************************************PARALLEL
 
              ! Scalar product of vectors t and t
              ! tt = t * t
-             tt_loc = 0._kr
-             do isub_loc = 1,nsub_loc
-                call levels_dd_dotprod_local(ilevel,isub_loc,bicgstab_data(isub_loc)%t,bicgstab_data(isub_loc)%lt, &
-                                             bicgstab_data(isub_loc)%t,bicgstab_data(isub_loc)%lt, &
-                                             tt_sub)
-                tt_loc = tt_loc + tt_sub
+             do icol = 1,nrhs_use
+                tt_loc(icol) = 0._kr
+                do isub_loc = 1,nsub_loc
+                   offi = (icol-1)*(bicgstab_data(isub_loc)%lt/nrhs_use)
+                   call levels_dd_dotprod_local(ilevel,isub_loc,&
+                                   bicgstab_data(isub_loc)%t(offi+1:offi+bicgstab_data(isub_loc)%lt/nrhs_use), &
+                                   bicgstab_data(isub_loc)%lt/nrhs_use, &
+                                   bicgstab_data(isub_loc)%t(offi+1:offi+bicgstab_data(isub_loc)%lt/nrhs_use), &
+                                   bicgstab_data(isub_loc)%lt/nrhs_use, &
+                                   tt_sub)
+                   tt_loc(icol) = tt_loc(icol) + tt_sub
+                end do
              end do
     !***************************************************************PARALLEL
-             call MPI_ALLREDUCE(tt_loc,tt, 1, MPI_DOUBLE_PRECISION,&
-                                MPI_SUM, comm_all, ierr) 
+             call MPI_ALLREDUCE(tt_loc,tt, nrhs_use, MPI_DOUBLE_PRECISION,&
+                                MPI_SUM, comm_all, ierr)
     !***************************************************************PARALLEL
              if (debug) then
                 if (myid.eq.0) then
-                   call info(routine_name,'tt =',tt)
+                   call info(routine_name,'tt =',maxval(tt))
                 end if
              end if
 
              omega = ts/tt
              if (debug) then
                 if (myid.eq.0) then
-                   call info(routine_name,'omega =',omega)
+                   call info(routine_name,'omega =',maxval(omega))
                 end if
              end if
 
@@ -2927,47 +3184,56 @@
              !soli = soli + omega*z
              !res  = s - omega*t
              do isub_loc = 1,nsub_loc
-                lsoli = bicgstab_data(isub_loc)%lsoli
-                do i = 1,lsoli
-                   bicgstab_data(isub_loc)%soli(i) = bicgstab_data(isub_loc)%soli(i) &
-                                                   + omega * bicgstab_data(isub_loc)%z(i) 
-                   bicgstab_data(isub_loc)%resi(i) = bicgstab_data(isub_loc)%s(i) - omega * bicgstab_data(isub_loc)%t(i)
+                lsoli = bicgstab_data(isub_loc)%lsoli/nrhs_use
+                do icol = 1,nrhs_use
+                   offi = (icol-1)*lsoli
+                   do i = 1,lsoli
+                      bicgstab_data(isub_loc)%soli(offi+i) = bicgstab_data(isub_loc)%soli(offi+i) &
+                                                      + omega(icol) * bicgstab_data(isub_loc)%z(offi+i)
+                      bicgstab_data(isub_loc)%resi(offi+i) = bicgstab_data(isub_loc)%s(offi+i) &
+                                                   - omega(icol) * bicgstab_data(isub_loc)%t(offi+i)
+                   end do
                 end do
              end do
 
-             ! determine norm of residual 
+             ! determine norm of residual
              ! normres = ||resi||
-             normres2_loc = 0._kr
-             do isub_loc = 1,nsub_loc
-                call levels_dd_dotprod_local(ilevel,isub_loc, &
-                                             bicgstab_data(isub_loc)%resi,bicgstab_data(isub_loc)%lresi, &
-                                             bicgstab_data(isub_loc)%resi,bicgstab_data(isub_loc)%lresi, &
-                                             normres2_sub)
-                normres2_loc = normres2_loc + normres2_sub
+             do icol = 1,nrhs_use
+                normres2_loc(icol) = 0._kr
+                do isub_loc = 1,nsub_loc
+                   offi = (icol-1)*(bicgstab_data(isub_loc)%lresi/nrhs_use)
+                   call levels_dd_dotprod_local(ilevel,isub_loc, &
+                                   bicgstab_data(isub_loc)%resi(offi+1:offi+bicgstab_data(isub_loc)%lresi/nrhs_use), &
+                                   bicgstab_data(isub_loc)%lresi/nrhs_use, &
+                                   bicgstab_data(isub_loc)%resi(offi+1:offi+bicgstab_data(isub_loc)%lresi/nrhs_use), &
+                                   bicgstab_data(isub_loc)%lresi/nrhs_use, &
+                                   normres2_sub)
+                   normres2_loc(icol) = normres2_loc(icol) + normres2_sub
+                end do
              end do
     !***************************************************************PARALLEL
-             call MPI_ALLREDUCE(normres2_loc,normres2, 1, MPI_DOUBLE_PRECISION, &
-                                MPI_SUM, comm_all, ierr) 
+             call MPI_ALLREDUCE(normres2_loc,normres2, nrhs_use, MPI_DOUBLE_PRECISION, &
+                                MPI_SUM, comm_all, ierr)
     !***************************************************************PARALLEL
              normres = sqrt(normres2)
              if (debug) then
                 if (myid.eq.0) then
-                   call info(routine_name,'normres =',normres)
+                   call info(routine_name,'normres =',maxval(normres))
                 end if
              end if
 
              ! Evaluation of stopping criterion
              relres = normres/normrhs
-                
+
     ! Print residual to screen
              if (myid.eq.0) then
                 call info (routine_name, 'iteration: ',dble(iter))
-                call info (routine_name, '          relative residual: ',relres)
+                call info (routine_name, '          relative residual: ',maxval(relres))
              end if
 
     ! Check convergence
     !  relres < tol
-             if (relres.lt.tol) then
+             if (all(relres.lt.tol)) then
                 if (myid.eq.0) then
                    call info (routine_name, 'Number of BICGSTAB iterations: ',dble(iter) )
                 end if
@@ -2987,7 +3253,7 @@
              end if
 
              ! Check of decreasing of residual
-             if (relres.lt.lastres) then
+             if (maxval(relres).lt.lastres) then
                 ndecr = 0
              else
                 ndecr = ndecr + 1
@@ -3000,7 +3266,7 @@
                    exit
                 end if
              end if
-             lastres = relres
+             lastres = maxval(relres)
 
     ! Shift rho
              rhoold = rho
@@ -3112,16 +3378,19 @@
 
           integer :: myid
           integer :: nsub, nsub_loc
-          integer :: isub_loc
+          integer :: isub_loc, i
           integer :: iter, ndecr
           integer :: ndofis, nnodis
+          integer :: nrhs_use, icol, offi, lvec
 
-          ! steepest descent vars
-          real(kr) :: normrhs, normres2, normres, normres2_loc, normres2_sub
-          real(kr) :: rz, rz_loc, rz_sub
-          real(kr) :: zaz, zaz_loc, zaz_sub
-          real(kr) :: alpha 
-          real(kr) :: relres, lastres
+          ! steepest descent vars - one entry per right-hand side column
+          real(kr) :: normres2_sub, rz_sub, zaz_sub
+          real(kr),allocatable :: normrhs(:), normres2(:), normres(:), normres2_loc(:)
+          real(kr),allocatable :: rz(:), rz_loc(:)
+          real(kr),allocatable :: zaz(:), zaz_loc(:)
+          real(kr),allocatable :: alpha(:)
+          real(kr),allocatable :: relres(:)
+          real(kr) :: lastres
 
           ! MPI vars
           integer :: ierr
@@ -3142,6 +3411,15 @@
           ! find number of subdomains
           call levels_get_number_of_subdomains(ilevel,nsub,nsub_loc)
 
+          ! find number of right-hand sides batched together in this solve
+          call levels_get_nrhs(ilevel,nrhs_use)
+
+          allocate(normrhs(nrhs_use), normres2(nrhs_use), normres(nrhs_use), normres2_loc(nrhs_use))
+          allocate(rz(nrhs_use), rz_loc(nrhs_use))
+          allocate(zaz(nrhs_use), zaz_loc(nrhs_use))
+          allocate(alpha(nrhs_use))
+          allocate(relres(nrhs_use))
+
           ! prepare data and memory for steepest descent
           lcommon_krylov_data = nsub_loc
           allocate(common_krylov_data(lcommon_krylov_data))
@@ -3149,14 +3427,14 @@
           allocate(steepestdescent_data(lsteepestdescent_data))
           do isub_loc = 1,nsub_loc
              call levels_dd_get_interface_size(ilevel,isub_loc, ndofis, nnodis)
-             steepestdescent_data(isub_loc)%lsoli = ndofis
+             steepestdescent_data(isub_loc)%lsoli = ndofis*nrhs_use
              allocate(steepestdescent_data(isub_loc)%soli(steepestdescent_data(isub_loc)%lsoli))
-             steepestdescent_data(isub_loc)%lresi = ndofis
+             steepestdescent_data(isub_loc)%lresi = ndofis*nrhs_use
              allocate(steepestdescent_data(isub_loc)%resi(steepestdescent_data(isub_loc)%lresi))
 
-             steepestdescent_data(isub_loc)%lz = ndofis
+             steepestdescent_data(isub_loc)%lz = ndofis*nrhs_use
              allocate(steepestdescent_data(isub_loc)%z(steepestdescent_data(isub_loc)%lz))
-             steepestdescent_data(isub_loc)%laz = ndofis
+             steepestdescent_data(isub_loc)%laz = ndofis*nrhs_use
              allocate(steepestdescent_data(isub_loc)%az(steepestdescent_data(isub_loc)%laz))
           end do
 
@@ -3167,7 +3445,7 @@
                        steepestdescent_data(isub_loc)%resi,steepestdescent_data(isub_loc)%lresi)
              ! fix boundary conditions in residual to zero
              call levels_dd_fix_bc_interface_dual(ilevel,isub_loc,&
-                       steepestdescent_data(isub_loc)%resi,steepestdescent_data(isub_loc)%lresi)
+                       steepestdescent_data(isub_loc)%resi,steepestdescent_data(isub_loc)%lresi,nrhs_use)
           end do
 
           ! get initial residual
@@ -3190,48 +3468,52 @@
           ! fix boundary conditions in residual to zero
           do isub_loc = 1,nsub_loc
              call levels_dd_fix_bc_interface_dual(ilevel,isub_loc,&
-                     steepestdescent_data(isub_loc)%resi,steepestdescent_data(isub_loc)%lresi)
+                     steepestdescent_data(isub_loc)%resi,steepestdescent_data(isub_loc)%lresi,nrhs_use)
           end do
 
           ! compute norm of right-hand side
-          normres2_loc = 0._kr
-          do isub_loc = 1,nsub_loc
-             call levels_dd_dotprod_local(ilevel,isub_loc,&
-                                          steepestdescent_data(isub_loc)%resi,steepestdescent_data(isub_loc)%lresi, &
-                                          steepestdescent_data(isub_loc)%resi,steepestdescent_data(isub_loc)%lresi, &
-                                          normres2_sub)
-             normres2_loc = normres2_loc + normres2_sub
+          do icol = 1,nrhs_use
+             normres2_loc(icol) = 0._kr
+             do isub_loc = 1,nsub_loc
+                lvec = steepestdescent_data(isub_loc)%lresi/nrhs_use
+                offi = (icol-1)*lvec
+                call levels_dd_dotprod_local(ilevel,isub_loc,&
+                                             steepestdescent_data(isub_loc)%resi(offi+1:offi+lvec),lvec, &
+                                             steepestdescent_data(isub_loc)%resi(offi+1:offi+lvec),lvec, &
+                                             normres2_sub)
+                normres2_loc(icol) = normres2_loc(icol) + normres2_sub
+             end do
           end do
     !***************************************************************PARALLEL
-          call MPI_ALLREDUCE(normres2_loc,normres2, 1, MPI_DOUBLE_PRECISION,&
-                             MPI_SUM, comm_all, ierr) 
+          call MPI_ALLREDUCE(normres2_loc,normres2, nrhs_use, MPI_DOUBLE_PRECISION,&
+                             MPI_SUM, comm_all, ierr)
     !***************************************************************PARALLEL
           normrhs = sqrt(normres2)
           if (debug) then
              if (myid.eq.0) then
-                call info(routine_name,'Norm of the right-hand side =',normrhs)
+                call info(routine_name,'Norm of the right-hand side =',maxval(normrhs))
              end if
           end if
 
           ! Check of zero right-hand side => all zero solution
-          if (normrhs.eq.0.0D0) then
+          if (all(normrhs.eq.0.0D0)) then
              if (myid.eq.0) then
                 call warning(routine_name,'initial residual zero => initial solution exact')
              end if
-             return 
+             return
           end if
 
     ! Setting up the properties for decreasing residual
           ndecr   = 0
           lastres = 1.0_kr
 
-     
+
     !***********************************************************************
     !*************************MAIN LOOP OVER ITERATIONS*********************
     !***********************************************************************
           do iter = 1,maxit
 
-             ! Action of preconditioner M on vector resi 
+             ! Action of preconditioner M on vector resi
              ! z = M*resi
              if (debug) then
                 if (myid.eq.0) then
@@ -3258,73 +3540,77 @@
              end do
              call levels_sm_apply(common_krylov_data,lcommon_krylov_data)
 
-             ! determine ( r' * z ) 
-             ! normsoli = ||soli||
-             rz_loc = 0._kr
-             do isub_loc = 1,nsub_loc
-                call levels_dd_dotprod_local(ilevel,isub_loc, &
-                                             steepestdescent_data(isub_loc)%resi,steepestdescent_data(isub_loc)%lresi, &
-                                             steepestdescent_data(isub_loc)%z,steepestdescent_data(isub_loc)%lz, &
-                                             rz_sub)
-                rz_loc = rz_loc + rz_sub
+             ! determine ( r' * z ) and ( z' * A * z ) per column
+             do icol = 1,nrhs_use
+                rz_loc(icol)  = 0._kr
+                zaz_loc(icol) = 0._kr
+                do isub_loc = 1,nsub_loc
+                   lvec = steepestdescent_data(isub_loc)%lresi/nrhs_use
+                   offi = (icol-1)*lvec
+                   call levels_dd_dotprod_local(ilevel,isub_loc, &
+                                                steepestdescent_data(isub_loc)%resi(offi+1:offi+lvec),lvec, &
+                                                steepestdescent_data(isub_loc)%z(offi+1:offi+lvec),lvec, &
+                                                rz_sub)
+                   rz_loc(icol) = rz_loc(icol) + rz_sub
+                   call levels_dd_dotprod_local(ilevel,isub_loc, &
+                                                steepestdescent_data(isub_loc)%z(offi+1:offi+lvec),lvec, &
+                                                steepestdescent_data(isub_loc)%az(offi+1:offi+lvec),lvec, &
+                                                zaz_sub)
+                   zaz_loc(icol) = zaz_loc(icol) + zaz_sub
+                end do
              end do
     !***************************************************************PARALLEL
-             call MPI_ALLREDUCE(rz_loc,rz, 1, MPI_DOUBLE_PRECISION, &
-                                MPI_SUM, comm_all, ierr) 
-    !***************************************************************PARALLEL
-
-             ! determine ( z' * A * z ) 
-             zaz_loc = 0._kr
-             do isub_loc = 1,nsub_loc
-                call levels_dd_dotprod_local(ilevel,isub_loc, &
-                                             steepestdescent_data(isub_loc)%z,steepestdescent_data(isub_loc)%lz, &
-                                             steepestdescent_data(isub_loc)%az,steepestdescent_data(isub_loc)%laz, &
-                                             zaz_sub)
-                zaz_loc = zaz_loc + zaz_sub
-             end do
-    !***************************************************************PARALLEL
-             call MPI_ALLREDUCE(zaz_loc,zaz, 1, MPI_DOUBLE_PRECISION, &
-                                MPI_SUM, comm_all, ierr) 
+             call MPI_ALLREDUCE(rz_loc,rz, nrhs_use, MPI_DOUBLE_PRECISION, &
+                                MPI_SUM, comm_all, ierr)
+             call MPI_ALLREDUCE(zaz_loc,zaz, nrhs_use, MPI_DOUBLE_PRECISION, &
+                                MPI_SUM, comm_all, ierr)
     !***************************************************************PARALLEL
 
              ! determine alpha
              ! alpha = ( r' * z ) / ( z' * A * z )
              alpha = rz / zaz
 
-             ! update solution
-             ! soli = soli + alpha * z 
+             ! update solution and residual
+             ! soli = soli + alpha * z
+             ! resi = resi - alpha * Az
              do isub_loc = 1,nsub_loc
-                steepestdescent_data(isub_loc)%soli = steepestdescent_data(isub_loc)%soli &
-                                                    + alpha * steepestdescent_data(isub_loc)%z 
-             end do
-
-             ! update residual
-             ! resi = resi - alpha * Az 
-             do isub_loc = 1,nsub_loc
-                steepestdescent_data(isub_loc)%resi = steepestdescent_data(isub_loc)%resi &
-                                                    - alpha * steepestdescent_data(isub_loc)%az 
+                lvec = steepestdescent_data(isub_loc)%lsoli/nrhs_use
+                do icol = 1,nrhs_use
+                   offi = (icol-1)*lvec
+                   do i = 1,lvec
+                      steepestdescent_data(isub_loc)%soli(offi+i) = steepestdescent_data(isub_loc)%soli(offi+i) &
+                                                                  + alpha(icol) * steepestdescent_data(isub_loc)%z(offi+i)
+                      steepestdescent_data(isub_loc)%resi(offi+i) = steepestdescent_data(isub_loc)%resi(offi+i) &
+                                                                  - alpha(icol) * steepestdescent_data(isub_loc)%az(offi+i)
+                   end do
+                end do
                 call levels_dd_fix_bc_interface_dual(ilevel,isub_loc,&
-                                           steepestdescent_data(isub_loc)%resi,steepestdescent_data(isub_loc)%lresi)
+                                           steepestdescent_data(isub_loc)%resi,steepestdescent_data(isub_loc)%lresi,&
+                                           nrhs_use)
              end do
 
-             ! determine norm of residual 
+             ! determine norm of residual
              ! normres = ||resi||
-             normres2_loc = 0._kr
-             do isub_loc = 1,nsub_loc
-                call levels_dd_dotprod_local(ilevel,isub_loc, &
-                                             steepestdescent_data(isub_loc)%resi,steepestdescent_data(isub_loc)%lresi, &
-                                             steepestdescent_data(isub_loc)%resi,steepestdescent_data(isub_loc)%lresi, &
-                                             normres2_sub)
-                normres2_loc = normres2_loc + normres2_sub
+             do icol = 1,nrhs_use
+                normres2_loc(icol) = 0._kr
+                do isub_loc = 1,nsub_loc
+                   lvec = steepestdescent_data(isub_loc)%lresi/nrhs_use
+                   offi = (icol-1)*lvec
+                   call levels_dd_dotprod_local(ilevel,isub_loc, &
+                                                steepestdescent_data(isub_loc)%resi(offi+1:offi+lvec),lvec, &
+                                                steepestdescent_data(isub_loc)%resi(offi+1:offi+lvec),lvec, &
+                                                normres2_sub)
+                   normres2_loc(icol) = normres2_loc(icol) + normres2_sub
+                end do
              end do
     !***************************************************************PARALLEL
-             call MPI_ALLREDUCE(normres2_loc,normres2, 1, MPI_DOUBLE_PRECISION, &
-                                MPI_SUM, comm_all, ierr) 
+             call MPI_ALLREDUCE(normres2_loc,normres2, nrhs_use, MPI_DOUBLE_PRECISION, &
+                                MPI_SUM, comm_all, ierr)
     !***************************************************************PARALLEL
              normres = sqrt(normres2)
              if (debug) then
                 if (myid.eq.0) then
-                   call info(routine_name,'normres =',normres)
+                   call info(routine_name,'normres =',maxval(normres))
                 end if
              end if
 
@@ -3334,12 +3620,12 @@
     ! Print residual to screen
              if (myid.eq.0) then
                 call info (routine_name, 'iteration: ',iter)
-                call info (routine_name, '          relative residual: ',relres)
+                call info (routine_name, '          relative residual: ',maxval(relres))
              end if
 
-    ! Check convergence in the half step
+    ! Check convergence
     !  relres < tol
-             if (relres.lt.tol) then
+             if (all(relres.lt.tol)) then
                 if (myid.eq.0) then
                    call info (routine_name, ': Number of steepest descent iterations: ',iter )
                 end if
@@ -3359,7 +3645,7 @@
              end if
 
              ! Check of decreasing of residual
-             if (relres.lt.lastres) then
+             if (maxval(relres).lt.lastres) then
                 ndecr = 0
              else
                 ndecr = ndecr + 1
@@ -3369,7 +3655,7 @@
                    end if
                 end if
              end if
-             lastres = relres
+             lastres = maxval(relres)
 
           end do
     !*************************END OF MAIN LOOP OVER ITERATIONS**************
@@ -3471,7 +3757,7 @@
       do ibasis = 1,nactive_cols_recycling_basis
          do isub_loc = 1,nsub_loc
             call levels_dd_dotprod_local(ilevel,isub_loc,&
-                                         recycling_basis(isub_loc)%v(:,ibasis),recycling_basis(isub_loc)%lv1, &
+                                         recycling_basis(isub_loc)%v(:,ibasis,1),recycling_basis(isub_loc)%lv1, &
                                          krylov_data(isub_loc)%vec_in,krylov_data(isub_loc)%lvec_in, &
                                          vtr_sub)
             vtr_loc(ibasis) = vtr_loc(ibasis) + vtr_sub
@@ -3496,7 +3782,7 @@
       ! res <- res - V*(V'V)^(-1)*V'*res
       do isub_loc = 1,nsub_loc
          krylov_data(isub_loc)%vec_in = krylov_data(isub_loc)%vec_in &
-                                      - matmul(recycling_basis(isub_loc)%v(:,1:nactive_cols_recycling_basis), &
+                                      - matmul(recycling_basis(isub_loc)%v(:,1:nactive_cols_recycling_basis,1), &
                                                vtr(1:nactive_cols_recycling_basis) )
       end do
 
@@ -3903,19 +4189,19 @@
          laux1 = recycling_basis(isub_loc)%lap_buffer1
          laux2 = nbuffer
          allocate(aux(laux1,laux2))
-         aux = recycling_basis(isub_loc)%ap_buffer(:,1:nbuffer)
+         aux = recycling_basis(isub_loc)%ap_buffer(:,1:nbuffer,1)
          do j = 1,nbuffer
             call levels_dd_weightsi_apply(1,isub_loc,aux(:,j),laux1)
          end do
-         vtw22_loc = vtw22_loc + matmul(transpose(recycling_basis(isub_loc)%p_buffer(:,1:nbuffer)), &
+         vtw22_loc = vtw22_loc + matmul(transpose(recycling_basis(isub_loc)%p_buffer(:,1:nbuffer,1)), &
                                         aux(:,1:nbuffer))
          deallocate(aux)
       !do ibasis = 1,nbuffer
       !   do jbasis = 1,nbuffer
       !      do isub_loc = 1,nsub_loc
       !         call levels_dd_dotprod_local(ilevel,isub_loc,&
-      !                                      recycling_basis(isub_loc)%p_buffer(:,ibasis),recycling_basis(isub_loc)%lp_buffer1, &
-      !                                      recycling_basis(isub_loc)%ap_buffer(:,jbasis),recycling_basis(isub_loc)%lap_buffer1, &
+      !                                      recycling_basis(isub_loc)%p_buffer(:,ibasis,1),recycling_basis(isub_loc)%lp_buffer1, &
+      !                                      recycling_basis(isub_loc)%ap_buffer(:,jbasis,1),recycling_basis(isub_loc)%lap_buffer1, &
       !                                      vtw22_sub)
       !         vtw22_loc(ibasis,jbasis) = vtw22_loc(ibasis,jbasis) + vtw22_sub
       !      end do
@@ -3958,11 +4244,11 @@
             room = recycling_basis(isub_loc)%lv2 - nactive_cols_recycling_basis
             nvectors_to_copy = min(nbuffer,room)
 
-            recycling_basis(isub_loc)%v(:,nactive_cols_recycling_basis+1:nactive_cols_recycling_basis+nvectors_to_copy) = &
-            recycling_basis(isub_loc)%p_buffer(:,1:nvectors_to_copy) 
+            recycling_basis(isub_loc)%v(:,nactive_cols_recycling_basis+1:nactive_cols_recycling_basis+nvectors_to_copy,1) = &
+            recycling_basis(isub_loc)%p_buffer(:,1:nvectors_to_copy,1) 
 
-            recycling_basis(isub_loc)%w(:,nactive_cols_recycling_basis+1:nactive_cols_recycling_basis+nvectors_to_copy) = &
-            recycling_basis(isub_loc)%ap_buffer(:,1:nvectors_to_copy) 
+            recycling_basis(isub_loc)%w(:,nactive_cols_recycling_basis+1:nactive_cols_recycling_basis+nvectors_to_copy,1) = &
+            recycling_basis(isub_loc)%ap_buffer(:,1:nvectors_to_copy,1) 
 
          !   recycling_idvtw(nactive_cols_recycling_basis+1:nactive_cols_recycling_basis+nvectors_to_copy) = 1._kr
          end do
@@ -3978,17 +4264,17 @@
 
             if (shift > 0) then
                lstored = nactive_cols_recycling_basis - shift
-               recycling_basis(isub_loc)%v(:,1:lstored) = recycling_basis(isub_loc)%v(:,shift+1:nactive_cols_recycling_basis)
-               recycling_basis(isub_loc)%w(:,1:lstored) = recycling_basis(isub_loc)%w(:,shift+1:nactive_cols_recycling_basis)
+               recycling_basis(isub_loc)%v(:,1:lstored,1) = recycling_basis(isub_loc)%v(:,shift+1:nactive_cols_recycling_basis,1)
+               recycling_basis(isub_loc)%w(:,1:lstored,1) = recycling_basis(isub_loc)%w(:,shift+1:nactive_cols_recycling_basis,1)
 
                !recycling_idvtw(nactive_cols_recycling_basis+1:nactive_cols_recycling_basis+nbuffer) = 1._kr
             end if
 
-            recycling_basis(isub_loc)%v(:,nactive_cols_recycling_basis-shift+1:nactive_cols_recycling_basis-shift+nbuffer) = &
-            recycling_basis(isub_loc)%p_buffer(:,1:nbuffer) 
+            recycling_basis(isub_loc)%v(:,nactive_cols_recycling_basis-shift+1:nactive_cols_recycling_basis-shift+nbuffer,1) = &
+            recycling_basis(isub_loc)%p_buffer(:,1:nbuffer,1) 
 
-            recycling_basis(isub_loc)%w(:,nactive_cols_recycling_basis-shift+1:nactive_cols_recycling_basis-shift+nbuffer) = &
-            recycling_basis(isub_loc)%ap_buffer(:,1:nbuffer) 
+            recycling_basis(isub_loc)%w(:,nactive_cols_recycling_basis-shift+1:nactive_cols_recycling_basis-shift+nbuffer,1) = &
+            recycling_basis(isub_loc)%ap_buffer(:,1:nbuffer,1) 
 
             !recycling_idvtw(nactive_cols_recycling_basis+1:nactive_cols_recycling_basis+nbuffer) = 1._kr
          end do
@@ -4206,15 +4492,15 @@
 
          ! Store the first eigenvectors to V and W
          do isub_loc = 1,nsub_loc
-            recycling_basis(isub_loc)%v(:,1:nstore) &
-               = matmul(recycling_basis(isub_loc)%v(:,1:nactive_cols_recycling_basis), &
+            recycling_basis(isub_loc)%v(:,1:nstore,1) &
+               = matmul(recycling_basis(isub_loc)%v(:,1:nactive_cols_recycling_basis,1), &
                         eigvecs(1:nactive_cols_recycling_basis,startv:endw)) &
-               + matmul(recycling_basis(isub_loc)%p_buffer(:,1:nbuffer), &
+               + matmul(recycling_basis(isub_loc)%p_buffer(:,1:nbuffer,1), &
                         eigvecs(nactive_cols_recycling_basis+1:nallvec,startv:endw))
-            recycling_basis(isub_loc)%w(:,1:nstore) &
-               = matmul(recycling_basis(isub_loc)%w(:,1:nactive_cols_recycling_basis), &
+            recycling_basis(isub_loc)%w(:,1:nstore,1) &
+               = matmul(recycling_basis(isub_loc)%w(:,1:nactive_cols_recycling_basis,1), &
                         eigvecs(1:nactive_cols_recycling_basis,startv:endw)) &
-               + matmul(recycling_basis(isub_loc)%ap_buffer(:,1:nbuffer), &
+               + matmul(recycling_basis(isub_loc)%ap_buffer(:,1:nbuffer,1), &
                         eigvecs(nactive_cols_recycling_basis+1:nallvec,startv:endw))
          end do
          nactive_cols_recycling_basis = nstore
@@ -4226,11 +4512,11 @@
          ! deflate a constant vector, e.g. to be able to solve a pure Neumann problem
          if (deflate_constant .and. nactive_cols_recycling_basis > 0) then
             do isub_loc = 1,nsub_loc
-               recycling_basis(isub_loc)%v(:,1:1) = 1._kr
+               recycling_basis(isub_loc)%v(:,1:1,1) = 1._kr
                common_krylov_data(isub_loc)%lvec_in  = recycling_basis(isub_loc)%lv1
-               common_krylov_data(isub_loc)%vec_in  => recycling_basis(isub_loc)%v(:,1)
+               common_krylov_data(isub_loc)%vec_in  => recycling_basis(isub_loc)%v(:,1,1)
                common_krylov_data(isub_loc)%lvec_out = recycling_basis(isub_loc)%lw1
-               common_krylov_data(isub_loc)%vec_out => recycling_basis(isub_loc)%w(:,1)
+               common_krylov_data(isub_loc)%vec_out => recycling_basis(isub_loc)%w(:,1,1)
             end do
             call levels_sm_apply(common_krylov_data,nsub_loc)
          end if

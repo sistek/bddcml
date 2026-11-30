@@ -658,9 +658,12 @@ subroutine levels_upload_subdomain_data(nelem, nnod, ndof, ndim, meshdim, &
                                         user_constraints,luser_constraints1,luser_constraints2, &
                                         element_data,lelement_data1,lelement_data2, &
                                         dof_data,ldof_data, &
-                                        find_components, use_dual_mesh_graph, neighbouring)
+                                        find_components, use_dual_mesh_graph, neighbouring, &
+                                        nrhs)
 !***********************************************************************************
 ! Subroutine for loading LOCAL data of one subdomain at first level
+! RHS/SOL/FIXV may carry NRHS stacked blocks (see the NRHS field of subdomain_type
+! in module_dd.f90); IFIX is always shared across all right-hand sides.
       use module_utils
       implicit none
       include "mpif.h"
@@ -708,10 +711,11 @@ subroutine levels_upload_subdomain_data(nelem, nnod, ndof, ndim, meshdim, &
       integer, intent(in)::  ldof_data           ! length of array DOF_DATA
       real(kr), intent(in):: dof_data(ldof_data) ! array for additional data on dofs      
       logical, intent(in)::  find_components
-      logical, intent(in)::  use_dual_mesh_graph  
-      integer, intent(in)::  neighbouring         
+      logical, intent(in)::  use_dual_mesh_graph
+      integer, intent(in)::  neighbouring
+      integer, intent(in), optional :: nrhs
 
-      ! local vars 
+      ! local vars
       character(*),parameter:: routine_name = 'LEVELS_UPLOAD_SUBDOMAIN_DATA'
 
       logical :: is_mesh_loaded 
@@ -769,12 +773,12 @@ subroutine levels_upload_subdomain_data(nelem, nnod, ndof, ndim, meshdim, &
                               isngn,lisngn, isvgvn,lisvgvn, isegn,lisegn,&
                               xyz,lxyz1,lxyz2, find_components, use_dual_mesh_graph, neighbouring)
 
-      call dd_upload_bc(levels(iactive_level)%subdomains(isub_loc), ifix,lifix, fixv,lfixv)
+      call dd_upload_bc(levels(iactive_level)%subdomains(isub_loc), ifix,lifix, fixv,lfixv, nrhs)
 
-      call dd_upload_rhs(levels(iactive_level)%subdomains(isub_loc), rhs,lrhs, is_rhs_complete)
+      call dd_upload_rhs(levels(iactive_level)%subdomains(isub_loc), rhs,lrhs, is_rhs_complete, nrhs)
 
       ! upload initial solution to DD structure
-      call dd_upload_solution(levels(iactive_level)%subdomains(isub_loc), sol,lsol)
+      call dd_upload_solution(levels(iactive_level)%subdomains(isub_loc), sol,lsol, nrhs)
       levels(iactive_level)%use_initial_solution = .true.
 
       ! check matrix format
@@ -819,10 +823,12 @@ end subroutine
 subroutine levels_change_subdomain_data(isub, &
                                         ifix,lifix, fixv,lfixv, &
                                         rhs,lrhs, is_rhs_complete, &
-                                        sol,lsol)
+                                        sol,lsol, &
+                                        nrhs)
 !***********************************************************************************
 ! Subroutine for loading new LOCAL data - right-hand side, new values of Dirichlet
 ! boundary conditions LOCAL data of one subdomain at first level
+! RHS/SOL/FIXV may carry NRHS stacked blocks; IFIX is always shared.
       use module_utils
       implicit none
 
@@ -836,6 +842,7 @@ subroutine levels_change_subdomain_data(isub, &
       logical, intent(in):: is_rhs_complete
       integer, intent(in):: lsol
       real(kr), intent(in):: sol(lsol)
+      integer, intent(in), optional :: nrhs
 
       ! local vars 
       character(*),parameter:: routine_name = 'LEVELS_CHANGE_SUBDOMAIN_DATA'
@@ -871,13 +878,13 @@ subroutine levels_change_subdomain_data(isub, &
       end if
 
       ! set new boundary conditions
-      call dd_upload_bc(levels(iactive_level)%subdomains(isub_loc), ifix,lifix, fixv,lfixv)
+      call dd_upload_bc(levels(iactive_level)%subdomains(isub_loc), ifix,lifix, fixv,lfixv, nrhs)
 
-      ! set new right hand side 
-      call dd_upload_rhs(levels(iactive_level)%subdomains(isub_loc), rhs,lrhs, is_rhs_complete)
+      ! set new right hand side
+      call dd_upload_rhs(levels(iactive_level)%subdomains(isub_loc), rhs,lrhs, is_rhs_complete, nrhs)
 
-      ! set new initial solution 
-      call dd_upload_solution(levels(iactive_level)%subdomains(isub_loc), sol,lsol)
+      ! set new initial solution
+      call dd_upload_solution(levels(iactive_level)%subdomains(isub_loc), sol,lsol, nrhs)
       levels(iactive_level)%use_initial_solution = .true.
       
 end subroutine
@@ -3829,6 +3836,9 @@ subroutine levels_corsub_first_level(common_krylov_data,lcommon_krylov_data)
       integer :: nsub_loc, isub_loc, nrhs
       integer :: ilevel
       logical :: solve_adjoint
+      integer :: nrhs_use, icol, offaug, offi
+      integer ::             laux3
+      real(kr),allocatable :: aux3(:)
 
       ! MPI vars
       integer :: comm_all, comm_self, myid, ierr
@@ -3846,10 +3856,6 @@ subroutine levels_corsub_first_level(common_krylov_data,lcommon_krylov_data)
          call error(routine_name,'Level is not prepared.')
       end if
 
-      ! set pointers
-      lresc => levels(ilevel)%lsolc
-      resc  => levels(ilevel)%solc
-
       ! get communicators
       comm_all  = levels(ilevel)%comm_all
       comm_self = levels(ilevel)%comm_self
@@ -3862,7 +3868,27 @@ subroutine levels_corsub_first_level(common_krylov_data,lcommon_krylov_data)
          call error(routine_name,'Inconsistent length of data.')
       end if
 
-      ! prepare global residual 
+      ! determine number of right-hand sides from subdomain data (set at upload time)
+      nrhs_use = 1
+      if (nsub_loc .gt. 0) nrhs_use = levels(ilevel)%subdomains(1)%nrhs
+
+      ! resize coarse residual buffer for the current NRHS if needed (operate
+      ! on the allocatable target directly, then (re-)associate the pointers,
+      ! to avoid disconnecting LEVELS(ILEVEL)%SOLC from a reallocated pointer)
+      if (allocated(levels(ilevel)%solc)) then
+         if (size(levels(ilevel)%solc) .ne. levels(ilevel)%ndofc*nrhs_use) then
+            deallocate(levels(ilevel)%solc)
+         end if
+      end if
+      if (.not. allocated(levels(ilevel)%solc)) then
+         levels(ilevel)%lsolc = levels(ilevel)%ndofc*nrhs_use
+         allocate(levels(ilevel)%solc(levels(ilevel)%lsolc))
+      end if
+      ! set pointers
+      lresc => levels(ilevel)%lsolc
+      resc  => levels(ilevel)%solc
+
+      ! prepare global residual
       allocate(rescaux(lresc))
       rescaux(:) = 0._kr
 
@@ -3876,31 +3902,31 @@ subroutine levels_corsub_first_level(common_krylov_data,lcommon_krylov_data)
          aux = common_krylov_data(isub_loc)%vec_in
 
          ! aux = wi * resi
-         call dd_weightsi_apply(levels(ilevel)%subdomains(isub_loc), aux,laux)
+         call dd_weightsi_apply(levels(ilevel)%subdomains(isub_loc), aux,laux, nrhs_use)
 
-         lrescs = ndofcs
+         lrescs = ndofcs*nrhs_use
          allocate(rescs(lrescs))
          rescs(:) = 0._kr
 
          ! rc = phis_dual' * wi * resi
-         call dd_phisi_dual_apply(levels(ilevel)%subdomains(isub_loc), aux,laux, rescs,lrescs)
+         call dd_phisi_dual_apply(levels(ilevel)%subdomains(isub_loc), aux,laux, rescs,lrescs, nrhs_use)
 
          ! embed local resc to global one
-         call dd_map_subc_to_globc(levels(ilevel)%subdomains(isub_loc), rescs,lrescs, rescaux,lresc)
+         call dd_map_subc_to_globc(levels(ilevel)%subdomains(isub_loc), rescs,lrescs, rescaux,lresc, nrhs_use)
 
          deallocate(aux)
          deallocate(rescs)
       end do
 
 !*****************************************************************MPI
-      call MPI_IREDUCE(rescaux,resc,lresc, MPI_DOUBLE_PRECISION, MPI_SUM, 0, comm_all, request, ierr) 
+      call MPI_IREDUCE(rescaux,resc,lresc, MPI_DOUBLE_PRECISION, MPI_SUM, 0, comm_all, request, ierr)
 !*****************************************************************MPI
 
       do isub_loc = 1,nsub_loc
          ! SUBDOMAIN CORRECTION
          ! prepare array of augmented size
          call dd_get_aug_size(levels(ilevel)%subdomains(isub_loc), ndofaaugs)
-         laux2 = ndofaaugs
+         laux2 = ndofaaugs*nrhs_use
          allocate(aux2(laux2))
          aux2(:) = 0._kr
          call dd_get_size(levels(ilevel)%subdomains(isub_loc), ndofs,nnods,nelems)
@@ -3911,21 +3937,36 @@ subroutine levels_corsub_first_level(common_krylov_data,lcommon_krylov_data)
          aux = common_krylov_data(isub_loc)%vec_in
 
          ! aux = wi * resi
-         call dd_weightsi_apply(levels(ilevel)%subdomains(isub_loc), aux,laux)
+         call dd_weightsi_apply(levels(ilevel)%subdomains(isub_loc), aux,laux, nrhs_use)
 
-         ! truncate the vector for embedding - zeros at the end
+         ! truncate the vector for embedding - zeros at the end, per right-hand side
+         ! (AUX2's NRHS blocks are strided by NDOFAAUGS, not by NDOFI/NDOFS, so the
+         ! "not using Schur complement" branch goes through a densely-packed scratch buffer)
          if (levels(ilevel)%subdomains(isub_loc)%is_aug_dense_active) then
             ! using Schur complement
-            aux2(1:ndofi) = aux
+            do icol = 1,nrhs_use
+               offaug = (icol-1)*ndofaaugs
+               offi   = (icol-1)*ndofi
+               aux2(offaug+1:offaug+ndofi) = aux(offi+1:offi+ndofi)
+            end do
          else
             ! not using Schur complement
-            call dd_map_subi_to_sub(levels(ilevel)%subdomains(isub_loc), aux,laux, aux2,ndofs)
+            laux3 = ndofs*nrhs_use
+            allocate(aux3(laux3))
+            aux3(:) = 0._kr
+            call dd_map_subi_to_sub(levels(ilevel)%subdomains(isub_loc), aux,laux, aux3,laux3, nrhs_use)
+            do icol = 1,nrhs_use
+               offaug = (icol-1)*ndofaaugs
+               offi   = (icol-1)*ndofs
+               aux2(offaug+1:offaug+ndofs) = aux3(offi+1:offi+ndofs)
+            end do
+            deallocate(aux3)
          end if
 
          if (profile) then
             call time_start
          end if
-         nrhs = 1
+         nrhs = nrhs_use
          solve_adjoint = .false.
          call dd_solve_aug(levels(ilevel)%subdomains(isub_loc), aux2,laux2, nrhs, solve_adjoint)
          if (profile) then
@@ -3937,11 +3978,23 @@ subroutine levels_corsub_first_level(common_krylov_data,lcommon_krylov_data)
 
          ! get interface part of the vector of preconditioned residual
          if (levels(ilevel)%subdomains(isub_loc)%is_aug_dense_active) then
-            common_krylov_data(isub_loc)%vec_out = aux2(1:ndofi)
+            do icol = 1,nrhs_use
+               offaug = (icol-1)*ndofaaugs
+               offi   = (icol-1)*ndofi
+               common_krylov_data(isub_loc)%vec_out(offi+1:offi+ndofi) = aux2(offaug+1:offaug+ndofi)
+            end do
          else
             common_krylov_data(isub_loc)%vec_out(:) = 0._kr
-            call dd_map_sub_to_subi(levels(ilevel)%subdomains(isub_loc), aux2,ndofs, &
-                                    common_krylov_data(isub_loc)%vec_out,common_krylov_data(isub_loc)%lvec_out)
+            laux3 = ndofs*nrhs_use
+            allocate(aux3(laux3))
+            do icol = 1,nrhs_use
+               offaug = (icol-1)*ndofaaugs
+               offi   = (icol-1)*ndofs
+               aux3(offi+1:offi+ndofs) = aux2(offaug+1:offaug+ndofs)
+            end do
+            call dd_map_sub_to_subi(levels(ilevel)%subdomains(isub_loc), aux3,laux3, &
+                                    common_krylov_data(isub_loc)%vec_out,common_krylov_data(isub_loc)%lvec_out, nrhs_use)
+            deallocate(aux3)
          end if
 
          deallocate(aux2)
@@ -3987,6 +4040,9 @@ subroutine levels_corsub_standard_level(ilevel)
       integer :: ndofs, nnods, nelems, ndofaaugs, ndofcs, nnodcs, ndofis, nnodis
       integer :: nsub_loc, isub_loc, nrhs, isub
       logical :: solve_adjoint
+      integer :: nrhs_use, icol, offaug, offd
+      integer ::             laux3
+      real(kr),allocatable :: aux3(:)
 
       ! MPI vars
       integer :: comm_all, comm_self, myid, nproc, ierr
@@ -4006,6 +4062,22 @@ subroutine levels_corsub_standard_level(ilevel)
       call MPI_COMM_RANK(comm_all,myid,ierr)
       call MPI_COMM_SIZE(comm_all,nproc,ierr)
 
+      ! number of right-hand sides is derived from the already-nrhs-scaled
+      ! residual buffer coming from the level below (see LEVELS_CORSUB_FIRST_LEVEL)
+      nrhs_use = 1
+      if (levels(ilevel-1)%ndofc .gt. 0) nrhs_use = levels(ilevel-1)%lsolc / levels(ilevel-1)%ndofc
+
+      ! resize this level's coarse residual buffer for the current NRHS if needed
+      if (allocated(levels(ilevel)%solc)) then
+         if (size(levels(ilevel)%solc) .ne. levels(ilevel)%ndofc*nrhs_use) then
+            deallocate(levels(ilevel)%solc)
+         end if
+      end if
+      if (.not. allocated(levels(ilevel)%solc)) then
+         levels(ilevel)%lsolc = levels(ilevel)%ndofc*nrhs_use
+         allocate(levels(ilevel)%solc(levels(ilevel)%lsolc))
+      end if
+
       ! set pointers
       lres  => levels(ilevel-1)%lsolc
       res   => levels(ilevel-1)%solc
@@ -4015,7 +4087,7 @@ subroutine levels_corsub_standard_level(ilevel)
       ! assure distribution of previous data from root
 !*****************************************************************MPI
       if (nproc > 1) then
-         call MPI_BCAST(res, lres , MPI_DOUBLE_PRECISION, 0, comm_all, ierr) 
+         call MPI_BCAST(res, lres , MPI_DOUBLE_PRECISION, 0, comm_all, ierr)
       end if
 !*****************************************************************MPI
 
@@ -4029,26 +4101,26 @@ subroutine levels_corsub_standard_level(ilevel)
          ! get dimensions
          call dd_get_size(levels(ilevel)%subdomains(isub_loc),ndofs,nnods,nelems)
 
-         lress = ndofs
+         lress = ndofs*nrhs_use
          allocate(ress(lress))
-         call dd_map_glob_to_sub(levels(ilevel)%subdomains(isub_loc), res,lres, ress,lress)
+         call dd_map_glob_to_sub(levels(ilevel)%subdomains(isub_loc), res,lres, ress,lress, nrhs_use)
 
          ! upload residual on subdomain to DD structure as RHS
-         call dd_upload_rhs(levels(ilevel)%subdomains(isub_loc), ress,lress, .true.)
+         call dd_upload_rhs(levels(ilevel)%subdomains(isub_loc), ress,lress, .true., nrhs_use)
          deallocate(ress)
       end do
 
       ! prepare reduced RHS, i.e. G for all subdomains of the level
       call dd_prepare_reduced_rhs_all(levels(ilevel)%subdomains,levels(ilevel)%lsubdomains, &
                                       levels(ilevel)%sub2proc,levels(ilevel)%lsub2proc,&
-                                      levels(ilevel)%indexsub,levels(ilevel)%lindexsub,& 
+                                      levels(ilevel)%indexsub,levels(ilevel)%lindexsub,&
                                       levels_just_direct_solve, comm_all)
 
-      ! prepare global coarse residual 
+      ! prepare global coarse residual
       allocate(rescaux(lresc))
       rescaux(:) = 0._kr
 
-      ! prepare global residual 
+      ! prepare global residual
       allocate(resaux(lres))
       resaux(:) = 0._kr
 
@@ -4061,57 +4133,65 @@ subroutine levels_corsub_standard_level(ilevel)
          call dd_get_coarse_size(levels(ilevel)%subdomains(isub_loc),ndofcs,nnodcs)
 
          ! load reduced rhs on subdomain
-         lgs = ndofis
+         lgs = ndofis*nrhs_use
          allocate(gs(lgs))
          call dd_get_reduced_rhs(levels(ilevel)%subdomains(isub_loc), gs,lgs)
 
          ! gs = w * gs
-         call dd_weightsi_apply(levels(ilevel)%subdomains(isub_loc), gs,lgs)
+         call dd_weightsi_apply(levels(ilevel)%subdomains(isub_loc), gs,lgs, nrhs_use)
 
-         ! make new residual on whole subdomain from gs
-         ! prepare local residual from condensed RHS
-         !lress = ndofs
-         !allocate(ress(lress))
-         !ress(:) = 0._kr
-
-         !call dd_map_subi_to_sub(levels(ilevel)%subdomains(isub_loc),gs,lgs,ress,lress)
-
-         lrescs = ndofcs
+         lrescs = ndofcs*nrhs_use
          allocate(rescs(lrescs))
          rescs(:) = 0._kr
 
          ! rc = phis_dual' * wi * resi
-         call dd_phisi_dual_apply(levels(ilevel)%subdomains(isub_loc), gs,lgs, rescs,lrescs)
+         call dd_phisi_dual_apply(levels(ilevel)%subdomains(isub_loc), gs,lgs, rescs,lrescs, nrhs_use)
 
          ! embed local resc to global one
-         call dd_map_subc_to_globc(levels(ilevel)%subdomains(isub_loc), rescs,lrescs, rescaux,lresc)
+         call dd_map_subc_to_globc(levels(ilevel)%subdomains(isub_loc), rescs,lrescs, rescaux,lresc, nrhs_use)
 
          ! SUBDOMAIN CORRECTION
          ! prepare array of augmented size
          call dd_get_aug_size(levels(ilevel)%subdomains(isub_loc), ndofaaugs)
-         lresaugs = ndofaaugs
+         lresaugs = ndofaaugs*nrhs_use
          allocate(resaugs(lresaugs))
          resaugs(:) = 0._kr
 
-         ! truncate the vector for embedding - zeros at the end
-         call dd_map_subi_to_sub(levels(ilevel)%subdomains(isub_loc),gs,lgs,resaugs,ndofs)
-         !do i = 1,ndofs
-         !   resaugs(i) = ress(i)
-         !end do
+         ! truncate the vector for embedding - zeros at the end, per right-hand side
+         ! (RESAUGS's NRHS blocks are strided by NDOFAAUGS, not NDOFS, so go through
+         ! a densely-packed scratch buffer, as in LEVELS_CORSUB_FIRST_LEVEL)
+         laux3 = ndofs*nrhs_use
+         allocate(aux3(laux3))
+         aux3(:) = 0._kr
+         call dd_map_subi_to_sub(levels(ilevel)%subdomains(isub_loc),gs,lgs,aux3,laux3, nrhs_use)
+         do icol = 1,nrhs_use
+            offaug = (icol-1)*ndofaaugs
+            offd   = (icol-1)*ndofs
+            resaugs(offaug+1:offaug+ndofs) = aux3(offd+1:offd+ndofs)
+         end do
+         deallocate(aux3)
 
-         nrhs = 1
+         nrhs = nrhs_use
          solve_adjoint = .false.
          call dd_solve_aug(levels(ilevel)%subdomains(isub_loc), resaugs,lresaugs, nrhs, solve_adjoint)
 
          ! apply weights
          ! z = wi * z
-         call dd_weights_apply(levels(ilevel)%subdomains(isub_loc), resaugs,ndofs)
+         ! (again via a densely-packed scratch buffer for the stride mismatch)
+         laux3 = ndofs*nrhs_use
+         allocate(aux3(laux3))
+         do icol = 1,nrhs_use
+            offaug = (icol-1)*ndofaaugs
+            offd   = (icol-1)*ndofs
+            aux3(offd+1:offd+ndofs) = resaugs(offaug+1:offaug+ndofs)
+         end do
+         call dd_weights_apply(levels(ilevel)%subdomains(isub_loc), aux3,laux3, nrhs_use)
 
          ! get global part of the vector of preconditioned residual
-         call dd_map_sub_to_glob(levels(ilevel)%subdomains(isub_loc), resaugs,ndofs, resaux,lres)
+         call dd_map_sub_to_glob(levels(ilevel)%subdomains(isub_loc), aux3,laux3, resaux,lres, nrhs_use)
+         deallocate(aux3)
 
          deallocate(resaugs)
-         !deallocate(ress)
          deallocate(gs)
          deallocate(rescs)
       end do
@@ -4122,8 +4202,8 @@ subroutine levels_corsub_standard_level(ilevel)
          ! some MPI libs do not like to reduce on a single process
          call MPI_REDUCE(rescaux,resc,lresc, MPI_DOUBLE_PRECISION, MPI_SUM, 0, comm_all, ierr)
          call MPI_REDUCE(resaux, res, lres , MPI_DOUBLE_PRECISION, MPI_SUM, 0, comm_all, ierr)
-      else 
-         ! perform a simple copy if it is just on the root process 
+      else
+         ! perform a simple copy if it is just on the root process
          resc = rescaux
          res  = resaux
       end if
@@ -4148,6 +4228,7 @@ subroutine levels_solve_last_level
       ! local vars
       integer :: ierr, myid, comm_all, comm_self
       integer :: ilevel
+      integer :: nrhs_use
 
       ilevel = nlevels
 
@@ -4159,10 +4240,14 @@ subroutine levels_solve_last_level
       lsolc => levels(ilevel-1)%lsolc
        solc => levels(ilevel-1)%solc
 
+      ! number of right-hand sides derived from the (already nrhs-scaled) coarse buffer
+      nrhs_use = 1
+      if (levels(ilevel-1)%ndofc .gt. 0) nrhs_use = lsolc / levels(ilevel-1)%ndofc
+
 ! Solve problem matrix
       ! right hand side and solution are correct only on root
       if (is_mumps_coarse_nontrivial) then
-         call mumps_resolve(mumps_coarse,solc,lsolc)
+         call mumps_resolve(mumps_coarse,solc,lsolc,nrhs_use)
       end if
 
 end subroutine
@@ -4202,6 +4287,7 @@ subroutine levels_add_standard_level(ilevel)
 
       integer :: ndofcs, nnodcs, nnods, nelems, ndofs, ndofis, nnodis, ndofos
       integer :: nsub_loc, isub_loc, i, isub
+      integer :: nrhs_use
 
       ! MPI vars
       integer :: comm_all, comm_self, myid, ierr
@@ -4227,6 +4313,11 @@ subroutine levels_add_standard_level(ilevel)
       lsolc => levels(ilevel)%lsolc
       solc  => levels(ilevel)%solc
 
+      ! number of right-hand sides derived from this level's own coarse
+      ! buffer, already sized by LEVELS_CORSUB_STANDARD_LEVEL during the up-sweep
+      nrhs_use = 1
+      if (levels(ilevel)%ndofc .gt. 0) nrhs_use = lsolc / levels(ilevel)%ndofc
+
       ! assure correct distribution of coarse solution
 !***************************************************************PARALLEL
       call MPI_BCAST(solc, lsolc, MPI_DOUBLE_PRECISION, 0, comm_all, ierr)
@@ -4247,32 +4338,32 @@ subroutine levels_add_standard_level(ilevel)
          call dd_get_coarse_size(levels(ilevel)%subdomains(isub_loc), ndofcs,nnodcs)
          call dd_get_size(levels(ilevel)%subdomains(isub_loc), ndofs,nnods,nelems)
 
-         lsolcs = ndofcs
+         lsolcs = ndofcs*nrhs_use
          allocate(solcs(lsolcs))
 
-         lsols  = ndofs
+         lsols  = ndofs*nrhs_use
          allocate(sols(lsols))
          sols(:)  = 0._kr
 
          ! restrict global solc to local solcs
-         call dd_map_globc_to_subc(levels(ilevel)%subdomains(isub_loc), solc,lsolc, solcs,lsolcs)
+         call dd_map_globc_to_subc(levels(ilevel)%subdomains(isub_loc), solc,lsolc, solcs,lsolcs, nrhs_use)
 
          ! COARSE CORRECTION
          ! z_i = z_i + phis_i * uc_i
-         call dd_phis_apply(levels(ilevel)%subdomains(isub_loc), solcs,lsolcs, sols,lsols)
+         call dd_phis_apply(levels(ilevel)%subdomains(isub_loc), solcs,lsolcs, sols,lsols, nrhs_use)
          ! apply weights
          ! z = wi * z
-         call dd_weights_apply(levels(ilevel)%subdomains(isub_loc), sols,lsols)
+         call dd_weights_apply(levels(ilevel)%subdomains(isub_loc), sols,lsols, nrhs_use)
 
-         call dd_map_sub_to_glob(levels(ilevel)%subdomains(isub_loc), sols,lsols, solaux,lsol)
+         call dd_map_sub_to_glob(levels(ilevel)%subdomains(isub_loc), sols,lsols, solaux,lsol, nrhs_use)
 
          deallocate(solcs)
          deallocate(sols)
       end do
 !*****************************************************************MPI
-      call MPI_ALLREDUCE(solaux, solaux2, lsol , MPI_DOUBLE_PRECISION, MPI_SUM, comm_all, ierr) 
+      call MPI_ALLREDUCE(solaux, solaux2, lsol , MPI_DOUBLE_PRECISION, MPI_SUM, comm_all, ierr)
 !*****************************************************************MPI
-      
+
       ! add corrections - sol already contains subdomain contributions
       ! TODO: this could be done only among neighbouring subdomains exactly as on the first level
       !       using commvec instead of global allreduce
@@ -4291,33 +4382,33 @@ subroutine levels_add_standard_level(ilevel)
          call dd_get_interface_size(levels(ilevel)%subdomains(isub_loc),ndofis,nnodis)
          ndofos = ndofs - ndofis
 
-         lsols  = ndofs
+         lsols  = ndofs*nrhs_use
          allocate(sols(lsols))
          sols(:) = 0._kr
 
          ! restrict global corrections to local sols
-         call dd_map_glob_to_sub(levels(ilevel)%subdomains(isub_loc), sol,lsol, sols,lsols)
+         call dd_map_glob_to_sub(levels(ilevel)%subdomains(isub_loc), sol,lsol, sols,lsols, nrhs_use)
 
          ! construct subdomain residual
-         lresos  = ndofos
+         lresos  = ndofos*nrhs_use
          allocate(resos(lresos))
          call dd_construct_interior_residual(levels(ilevel)%subdomains(isub_loc),&
-                                             sols,lsols, resos,lresos)
+                                             sols,lsols, resos,lresos, nrhs_use)
          ! solve interior problem
          call dd_solve_interior_problem(levels(ilevel)%subdomains(isub_loc), &
-                                        resos,lresos)
+                                        resos,lresos, nrhs_use)
 
          ! map interior solution to subdomain
          sols(:) = 0._kr
-         call dd_map_subo_to_sub(levels(ilevel)%subdomains(isub_loc), resos,lresos, sols,lsols)
+         call dd_map_subo_to_sub(levels(ilevel)%subdomains(isub_loc), resos,lresos, sols,lsols, nrhs_use)
          deallocate(resos)
 
          ! prolong subdomain sols to global sol
-         call dd_map_sub_to_glob(levels(ilevel)%subdomains(isub_loc), sols,lsols, solaux,lsol)
+         call dd_map_sub_to_glob(levels(ilevel)%subdomains(isub_loc), sols,lsols, solaux,lsol, nrhs_use)
          deallocate(sols)
       end do
 !*****************************************************************MPI
-      call MPI_ALLREDUCE(solaux, solaux2, lsol , MPI_DOUBLE_PRECISION, MPI_SUM, comm_all, ierr) 
+      call MPI_ALLREDUCE(solaux, solaux2, lsol , MPI_DOUBLE_PRECISION, MPI_SUM, comm_all, ierr)
 !*****************************************************************MPI
 
       ! subtract interior correction
@@ -4332,20 +4423,20 @@ subroutine levels_add_standard_level(ilevel)
 
          call dd_get_size(levels(ilevel)%subdomains(isub_loc), ndofs,nnods,nelems)
 
-         lsols  = ndofs
+         lsols  = ndofs*nrhs_use
          allocate(sols(lsols))
 
          ! restrict global corrections to local sols
-         call dd_map_glob_to_sub(levels(ilevel)%subdomains(isub_loc), sol,lsol, sols,lsols)
+         call dd_map_glob_to_sub(levels(ilevel)%subdomains(isub_loc), sol,lsol, sols,lsols, nrhs_use)
 
          ! add subdomain interior correction
-         call dd_add_interior_solution(levels(ilevel)%subdomains(isub_loc), sols,lsols)
+         call dd_add_interior_solution(levels(ilevel)%subdomains(isub_loc), sols,lsols, nrhs_use)
 
          ! apply weights
-         call dd_weights_apply(levels(ilevel)%subdomains(isub_loc), sols,lsols)
+         call dd_weights_apply(levels(ilevel)%subdomains(isub_loc), sols,lsols, nrhs_use)
 
          ! restrict prolong subdomain sols to global sol
-         call dd_map_sub_to_glob(levels(ilevel)%subdomains(isub_loc), sols,lsols, solaux,lsol)
+         call dd_map_sub_to_glob(levels(ilevel)%subdomains(isub_loc), sols,lsols, solaux,lsol, nrhs_use)
          deallocate(sols)
       end do
 !*****************************************************************MPI
@@ -4377,6 +4468,7 @@ subroutine levels_add_first_level(common_krylov_data,lcommon_krylov_data)
       integer :: ndofcs, nnodcs
       integer :: nsub_loc, isub_loc
       integer :: ilevel
+      integer :: nrhs_use
 
       ! MPI vars
       integer :: comm_all, comm_self, myid, ierr
@@ -4411,35 +4503,39 @@ subroutine levels_add_first_level(common_krylov_data,lcommon_krylov_data)
          call error(routine_name,'Inconsistent length of data.')
       end if
 
+      ! determine number of right-hand sides from subdomain data (set at upload time)
+      nrhs_use = 1
+      if (nsub_loc .gt. 0) nrhs_use = levels(ilevel)%subdomains(1)%nrhs
+
       do isub_loc = 1,nsub_loc
 
          call dd_get_coarse_size(levels(ilevel)%subdomains(isub_loc), ndofcs,nnodcs)
 
-         lsolcs = ndofcs
+         lsolcs = ndofcs*nrhs_use
          allocate(solcs(lsolcs))
 
          ! restrict global solc to local solcs
-         call dd_map_globc_to_subc(levels(ilevel)%subdomains(isub_loc), solc,lsolc, solcs,lsolcs)
+         call dd_map_globc_to_subc(levels(ilevel)%subdomains(isub_loc), solc,lsolc, solcs,lsolcs, nrhs_use)
 
          ! COARSE CORRECTION
          ! z_i = z_i + phis_i * uc_i
          call dd_phisi_apply(levels(ilevel)%subdomains(isub_loc), solcs,lsolcs, &
-                             common_krylov_data(isub_loc)%vec_out,common_krylov_data(isub_loc)%lvec_out)
+                             common_krylov_data(isub_loc)%vec_out,common_krylov_data(isub_loc)%lvec_out, nrhs_use)
          ! apply weights
          ! z = wi * z
          call dd_weightsi_apply(levels(ilevel)%subdomains(isub_loc), &
-                                common_krylov_data(isub_loc)%vec_out,common_krylov_data(isub_loc)%lvec_out)
+                                common_krylov_data(isub_loc)%vec_out,common_krylov_data(isub_loc)%lvec_out, nrhs_use)
 
          ! load Z for communication
          call dd_comm_upload(levels(ilevel)%subdomains(isub_loc), &
-                             common_krylov_data(isub_loc)%vec_out,common_krylov_data(isub_loc)%lvec_out)
+                             common_krylov_data(isub_loc)%vec_out,common_krylov_data(isub_loc)%lvec_out, nrhs_use)
 
          deallocate(solcs)
       end do
       ! communicate vector Z
       ! Interchange data
       call dd_comm_swapdata(levels(ilevel)%subdomains,levels(ilevel)%lsubdomains,&
-                            levels(ilevel)%indexsub,levels(ilevel)%lindexsub,&    
+                            levels(ilevel)%indexsub,levels(ilevel)%lindexsub,&
                             levels(ilevel)%sub2proc,levels(ilevel)%lsub2proc,&
                             comm_all)
       ! Download data
@@ -4447,7 +4543,7 @@ subroutine levels_add_first_level(common_krylov_data,lcommon_krylov_data)
 
          ! get contibution from neighbours
          call dd_comm_download(levels(ilevel)%subdomains(isub_loc), &
-                               common_krylov_data(isub_loc)%vec_out,common_krylov_data(isub_loc)%lvec_out)
+                               common_krylov_data(isub_loc)%vec_out,common_krylov_data(isub_loc)%lvec_out, nrhs_use)
       end do
 
 end subroutine
@@ -4477,10 +4573,36 @@ subroutine levels_get_number_of_subdomains(ilevel,nsub,nsub_loc)
 
 end subroutine
 
+!***************************************************
+subroutine levels_get_nrhs(ilevel,nrhs)
+!***************************************************
+! Subroutine for getting the number of right-hand sides currently uploaded
+! at a level (same value on every local subdomain, set at upload time).
+      use module_utils
+      implicit none
+
+! given index of level
+      integer,intent(in) :: ilevel
+! number of right-hand sides
+      integer,intent(out) :: nrhs
+      ! local vars
+      character(*),parameter:: routine_name = 'LEVELS_GET_NRHS'
+
+      ! check prerequisites
+      if (.not.levels(ilevel)%is_level_prepared) then
+         call error(routine_name,'Level is not prepared.')
+      end if
+
+      nrhs = 1
+      if (levels(ilevel)%nsub_loc .gt. 0) nrhs = levels(ilevel)%subdomains(1)%nrhs
+
+end subroutine
+
 !***********************************************************************************
 subroutine levels_prepare_interface_initial_data(isub_loc,solis,lsolis,resis,lresis)
 !***********************************************************************************
 ! Subroutine for initialization of solution and residual at interface of subdomain
+! SOLIS/RESIS may carry NRHS stacked blocks (lengths LSOLIS/NRHS, LRESIS/NRHS).
 ! module with utility routines
       use module_utils
 
@@ -4498,6 +4620,7 @@ subroutine levels_prepare_interface_initial_data(isub_loc,solis,lsolis,resis,lre
 
       integer :: isub_loc
       integer :: ndofs, nnods, nelems, ndofis, nnodis
+      integer :: nrhs_use
 
       integer ::             lsols
       real(kr),allocatable :: sols(:)
@@ -4515,16 +4638,19 @@ subroutine levels_prepare_interface_initial_data(isub_loc,solis,lsolis,resis,lre
       call dd_get_size(levels(ilevel)%subdomains(isub_loc),ndofs,nnods,nelems)
       call dd_get_interface_size(levels(ilevel)%subdomains(isub_loc),ndofis,nnodis)
 
+      nrhs_use = levels(ilevel)%subdomains(isub_loc)%nrhs
+
       ! allocate local subdomain solution
-      lsols  = ndofs
+      lsols  = ndofs*nrhs_use
       allocate(sols(lsols))
 
       if (levels(ilevel)%use_initial_solution) then
          ! set initial guess
          if ( levels(ilevel)%global_loading ) then
-            call dd_map_glob_to_sub(levels(ilevel)%subdomains(isub_loc),levels(ilevel)%sol,levels(ilevel)%lsol,sols,lsols)
+            call dd_map_glob_to_sub(levels(ilevel)%subdomains(isub_loc),levels(ilevel)%sol,levels(ilevel)%lsol,&
+                                    sols,lsols, nrhs_use)
          else
-            call dd_download_solution(levels(ilevel)%subdomains(isub_loc), sols,lsols)
+            call dd_download_solution(levels(ilevel)%subdomains(isub_loc), sols,lsols, nrhs_use)
          end if
       else
          ! set zero initial guess
@@ -4533,11 +4659,11 @@ subroutine levels_prepare_interface_initial_data(isub_loc,solis,lsolis,resis,lre
       end if
 
       ! set initial guess to satisfy Dirichlet boundary conditions
-      call dd_fix_bc(levels(ilevel)%subdomains(isub_loc), sols,lsols)
+      call dd_fix_bc(levels(ilevel)%subdomains(isub_loc), sols,lsols, nrhs_use)
 
       ! restrict solution to interface
       solis(:) = 0._kr
-      call dd_map_sub_to_subi(levels(ilevel)%subdomains(isub_loc), sols,lsols, solis,lsolis)
+      call dd_map_sub_to_subi(levels(ilevel)%subdomains(isub_loc), sols,lsols, solis,lsolis, nrhs_use)
       deallocate(sols)
 
       ! set initial residual to RHS
@@ -4587,6 +4713,8 @@ subroutine levels_sm_apply(common_krylov_data,lcommon_krylov_data)
       call MPI_COMM_RANK(comm_all,myid,ierr)
 
       ! vec_out = A*vec_in
+      ! VEC_IN/VEC_OUT may carry NRHS stacked blocks (SUB%NRHS, the same
+      ! value used throughout module_dd.f90's RHS/solution storage).
       ! Upload data
       do isub_loc = 1,levels(ilevel)%nsub_loc
 
@@ -4595,7 +4723,7 @@ subroutine levels_sm_apply(common_krylov_data,lcommon_krylov_data)
          if (profile) then
             call time_start
          end if
-         ncol = 1
+         ncol = levels(ilevel)%subdomains(isub_loc)%nrhs
          call dd_multiply_by_schur(levels(ilevel)%subdomains(isub_loc),&
                                    common_krylov_data(isub_loc)%vec_in,common_krylov_data(isub_loc)%lvec_in, &
                                    common_krylov_data(isub_loc)%vec_out,common_krylov_data(isub_loc)%lvec_out,ncol)
@@ -4607,20 +4735,21 @@ subroutine levels_sm_apply(common_krylov_data,lcommon_krylov_data)
          end if
 
          call dd_comm_upload(levels(ilevel)%subdomains(isub_loc), &
-                             common_krylov_data(isub_loc)%vec_out,common_krylov_data(isub_loc)%lvec_out)
+                             common_krylov_data(isub_loc)%vec_out,common_krylov_data(isub_loc)%lvec_out, ncol)
       end do
 
       ! Interchange data
       call dd_comm_swapdata(levels(ilevel)%subdomains,levels(ilevel)%lsubdomains,&
-                            levels(ilevel)%indexsub,levels(ilevel)%lindexsub,&    
+                            levels(ilevel)%indexsub,levels(ilevel)%lindexsub,&
                             levels(ilevel)%sub2proc,levels(ilevel)%lsub2proc,&
                             comm_all)
       ! Download data
       do isub_loc = 1,levels(ilevel)%nsub_loc
 
+         ncol = levels(ilevel)%subdomains(isub_loc)%nrhs
          ! add contibution from neighbours
          call dd_comm_download(levels(ilevel)%subdomains(isub_loc), &
-                               common_krylov_data(isub_loc)%vec_out,common_krylov_data(isub_loc)%lvec_out)
+                               common_krylov_data(isub_loc)%vec_out,common_krylov_data(isub_loc)%lvec_out, ncol)
       end do
 end subroutine
 
@@ -4647,6 +4776,7 @@ subroutine levels_postprocess_solution(krylov_data,lkrylov_data)
       integer,parameter :: ilevel = 1
       integer :: isub_loc, isub
       integer :: ndofs, nnods, nelems
+      integer :: nrhs_use
 
       integer ::             lsols
       real(kr),allocatable :: sols(:)
@@ -4666,9 +4796,10 @@ subroutine levels_postprocess_solution(krylov_data,lkrylov_data)
 
          ! determine size of subdomain
          call dd_get_size(levels(ilevel)%subdomains(isub_loc),ndofs,nnods,nelems)
+         nrhs_use = levels(ilevel)%subdomains(isub_loc)%nrhs
 
          ! allocate local subdomain solution
-         lsols  = ndofs
+         lsols  = ndofs*nrhs_use
          allocate(sols(lsols))
 
          ! set zero solution
@@ -4680,7 +4811,7 @@ subroutine levels_postprocess_solution(krylov_data,lkrylov_data)
                                   sols,lsols)
 
          ! upload solution to DD structure
-         call dd_upload_solution(levels(ilevel)%subdomains(isub_loc), sols,lsols)
+         call dd_upload_solution(levels(ilevel)%subdomains(isub_loc), sols,lsols, nrhs_use)
 
          deallocate(sols)
       end do
@@ -4694,10 +4825,11 @@ subroutine levels_postprocess_solution(krylov_data,lkrylov_data)
 end subroutine
 
 !*******************************************************
-subroutine levels_dd_download_solution(isub, sols,lsols)
+subroutine levels_dd_download_solution(isub, sols,lsols, nrhs)
 !*******************************************************
 ! Subroutine for obtaining LOCAL solution from DD structure.
 ! Only calls the function from DD module.
+! SOLS may carry NRHS stacked blocks of length LSOLS/NRHS.
 ! module for handling subdomain data
       use module_dd
 ! module with utility routines
@@ -4709,9 +4841,10 @@ subroutine levels_dd_download_solution(isub, sols,lsols)
       ! global index of subdomain
       integer, intent(in) ::  isub
 
-      ! local solution 
+      ! local solution
       integer, intent(in) ::  lsols
       real(kr), intent(out) :: sols(lsols)
+      integer, intent(in), optional :: nrhs
 
 ! local vars
       character(*),parameter:: routine_name = 'LEVELS_DD_DOWNLOAD_SOLUTION'
@@ -4727,16 +4860,17 @@ subroutine levels_dd_download_solution(isub, sols,lsols)
       end if
 
       ! obtain solution from DD structure
-      call dd_download_solution(levels(ilevel)%subdomains(isub_loc), sols,lsols)
+      call dd_download_solution(levels(ilevel)%subdomains(isub_loc), sols,lsols, nrhs)
 
 end subroutine
 
 !**********************************************
-subroutine levels_get_global_solution(sol,lsol)
+subroutine levels_get_global_solution(sol,lsol, nrhs)
 !**********************************************
 ! Subroutine for obtaining local solution from LEVELS and gathering global
 ! solution on root.
 ! It downloads it from the DD structures
+! SOL may carry NRHS stacked blocks of length LSOL/NRHS.
 ! module for handling subdomain data
       use module_dd
 ! module with utility routines
@@ -4748,6 +4882,7 @@ subroutine levels_get_global_solution(sol,lsol)
       ! global solution - allocated only at root
       integer, intent(in) ::  lsol
       real(kr), intent(out) :: sol(lsol)
+      integer, intent(in), optional :: nrhs
 
 ! local vars
       character(*),parameter:: routine_name = 'LEVELS_GET_GLOBAL_SOLUTION'
@@ -4770,6 +4905,10 @@ subroutine levels_get_global_solution(sol,lsol)
       integer :: ierr, myid, nproc, iproc, comm_all
       integer :: i, indv, nsub_locp
       integer :: stat(MPI_STATUS_SIZE)
+      integer :: nrhs_use, icol, offg, offs
+
+      nrhs_use = 1
+      if (present(nrhs)) nrhs_use = nrhs
 
       ! orient in communicators
       comm_all  = levels(ilevel)%comm_all
@@ -4778,7 +4917,7 @@ subroutine levels_get_global_solution(sol,lsol)
 
       ! check that array is properly allocated at root
       if (myid.eq.0) then
-         if (lsol.ne.levels(ilevel)%ndof) then
+         if (lsol.ne.levels(ilevel)%ndof*nrhs_use) then
             call error( routine_name, 'Space for global solution not properly allocated on root.',levels(ilevel)%ndof)
          end if
          sol(:) = 0._kr
@@ -4791,11 +4930,11 @@ subroutine levels_get_global_solution(sol,lsol)
          call dd_get_size(levels(ilevel)%subdomains(isub_loc),ndofs,nnods,nelems)
 
          ! allocate local subdomain solution
-         lsols  = ndofs
+         lsols  = ndofs*nrhs_use
          allocate(sols(lsols))
 
          ! obtain solution from DD structure
-         call dd_download_solution(levels(ilevel)%subdomains(isub_loc), sols,lsols)
+         call dd_download_solution(levels(ilevel)%subdomains(isub_loc), sols,lsols, nrhs_use)
 
          ! send solution to root
          lisvgvn = ndofs
@@ -4808,9 +4947,13 @@ subroutine levels_get_global_solution(sol,lsol)
             call MPI_SEND(sols,lsols,MPI_DOUBLE_PRECISION,0,isub,comm_all,ierr)
          else
             ! as root, first write my solution, then process others
-            do i = 1,ndofs
-               indv = isvgvn(i)
-               sol(indv) = sols(i)
+            do icol = 1,nrhs_use
+               offg = (icol-1)*levels(ilevel)%ndof
+               offs = (icol-1)*ndofs
+               do i = 1,ndofs
+                  indv = isvgvn(i)
+                  sol(offg+indv) = sols(offs+i)
+               end do
             end do
          end if
          deallocate(isvgvn)
@@ -4823,8 +4966,8 @@ subroutine levels_get_global_solution(sol,lsol)
          allocate(acceptedp(lacceptedp))
          acceptedp(:) = 0
          acceptedp(1) = levels(ilevel)%nsub_loc
-         ! get solutions from others 
-         do 
+         ! get solutions from others
+         do
             do iproc = 1,nproc-1
                nsub_locp = levels(ilevel)%sub2proc(iproc+2) - levels(ilevel)%sub2proc(iproc+1)
                if (acceptedp(iproc+1).lt.nsub_locp) then
@@ -4835,15 +4978,19 @@ subroutine levels_get_global_solution(sol,lsol)
                   lisvgvn = ndofs
                   allocate(isvgvn(lisvgvn))
                   call MPI_RECV(isvgvn,lisvgvn,MPI_INTEGER,iproc,isub,comm_all,stat,ierr)
-                  lsols = ndofs
+                  lsols = ndofs*nrhs_use
                   allocate(sols(lsols))
                   call MPI_RECV(sols,lsols,MPI_DOUBLE_PRECISION,iproc,isub,comm_all,stat,ierr)
 
                   ! as root, write received solution
-                  do i = 1,ndofs
-                     indv = isvgvn(i)
+                  do icol = 1,nrhs_use
+                     offg = (icol-1)*levels(ilevel)%ndof
+                     offs = (icol-1)*ndofs
+                     do i = 1,ndofs
+                        indv = isvgvn(i)
 
-                     sol(indv) = sols(i)
+                        sol(offg+indv) = sols(offs+i)
+                     end do
                   end do
 
                   deallocate(sols)
@@ -5098,22 +5245,24 @@ subroutine levels_dd_dotprod_local(ilevel,isub_loc, vec1,lvec1, vec2,lvec2, dotp
 end subroutine
 
 !*************************************************************
-subroutine levels_dd_weightsi_apply(ilevel,isub_loc, vec,lvec)
+subroutine levels_dd_weightsi_apply(ilevel,isub_loc, vec,lvec, nrhs)
 !*************************************************************
 ! Subroutine used for indirect access to DD data
 ! multiplies vector 1 and vector 2 using weights in DD, only uses vectors at
 ! interface
+! VEC may carry NRHS stacked blocks of length LVEC/NRHS.
       implicit none
 
       ! length of vector
-      integer,intent(in) ::   ilevel 
-      integer,intent(in) ::   isub_loc 
+      integer,intent(in) ::   ilevel
+      integer,intent(in) ::   isub_loc
       ! vectors to multiply
       integer,intent(in) ::  lvec
       real(kr), intent(inout) :: vec(lvec)
-      
+      integer,intent(in),optional :: nrhs
+
       ! add data from module and call function from adaptive module
-      call dd_weightsi_apply(levels(ilevel)%subdomains(isub_loc), vec,lvec)
+      call dd_weightsi_apply(levels(ilevel)%subdomains(isub_loc), vec,lvec, nrhs)
 
 end subroutine
 
@@ -5147,9 +5296,10 @@ subroutine levels_dd_get_interface_size(ilevel,isub_loc, ndofis, nnodis)
 end subroutine
 
 !*********************************************************************
-subroutine levels_dd_fix_bc_interface_dual(ilevel,isub_loc,resi,lresi)
+subroutine levels_dd_fix_bc_interface_dual(ilevel,isub_loc,resi,lresi, nrhs)
 !*********************************************************************
 ! Subroutine used for indirect access to DD data
+! RESI may carry NRHS stacked blocks of length LRESI/NRHS.
 ! module for distributed Krylov data storage
 ! module with utility routines
       use module_utils
@@ -5160,6 +5310,7 @@ subroutine levels_dd_fix_bc_interface_dual(ilevel,isub_loc,resi,lresi)
       integer,intent(in)     :: isub_loc
       integer,intent(in)     :: lresi
       real(kr),intent(inout) ::  resi(lresi)
+      integer,intent(in),optional :: nrhs
 
 ! local vars
       character(*),parameter:: routine_name = 'LEVELS_DD_FIX_BC_INTERFACE_DUAL'
@@ -5170,7 +5321,7 @@ subroutine levels_dd_fix_bc_interface_dual(ilevel,isub_loc,resi,lresi)
       end if
 
       ! fix BC on subdomain
-      call dd_fix_bc_interface_dual(levels(ilevel)%subdomains(isub_loc), resi,lresi)
+      call dd_fix_bc_interface_dual(levels(ilevel)%subdomains(isub_loc), resi,lresi, nrhs)
 
 end subroutine
 

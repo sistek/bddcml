@@ -70,7 +70,7 @@ program poisson_on_cube
 !     2 - steepest descent method
 !     3 - Chebyshev iteration (only to be used in connection to adaptive BDDC)
 !     5 - direct solve by MUMPS
-      integer,parameter :: krylov_method = 0  
+      integer,parameter :: krylov_method = 0
 
 ! use recycling of Krylov subspace
 !     0 - no recycling used
@@ -187,6 +187,9 @@ program poisson_on_cube
 
       ! input read from command line
       integer  :: num_el_per_sub_edge, num_sub_per_cube_edge ! basic properties of the cubes-in-cubes problem
+      integer  :: nrhs               ! number of right-hand sides to solve together (batched), default 1
+      integer  :: rhs_pattern_select ! which single RHS pattern to use when NRHS==1 (1,2, or 3) - used for
+                                      ! baseline comparison runs against a batched NRHS>1 run
 
       integer  :: num_el_per_cube_edge                        
       real(kr) :: hsize, el_vol                              ! elements size and volume
@@ -253,9 +256,12 @@ program poisson_on_cube
       ! data about resulting convergence
       integer ::  num_iter, converged_reason 
       real(kr) :: condition_number
-      real(kr) :: normRn_sol, normRn2, normRn2_loc, normRn2_sub 
-      real(kr) :: normL2_sol, normL2_loc, normL2_sub 
-      real(kr) :: normLinf_sol, normLinf_loc
+      real(kr),allocatable :: condition_number_all(:)
+      real(kr),allocatable :: normRn_sol(:), normRn2(:), normRn2_loc(:)
+      real(kr) :: normRn2_sub
+      real(kr),allocatable :: normL2_sol(:), normL2_loc(:)
+      real(kr) :: normL2_sub
+      real(kr),allocatable :: normLinf_sol(:), normLinf_loc(:)
 
       ! time variables
       real(kr) :: t_total, t_load, t_pc_setup, t_krylov
@@ -263,6 +269,7 @@ program poisson_on_cube
       ! small variables - indices, etc.
       integer :: ia, indinets, nne, idof, jdof, lelm
       integer :: ie, i, isub, j, ir
+      integer :: irhs, ipattern
       integer :: is_rhs_complete_int
       integer :: is_assembled_int
       character(len=32) :: aux
@@ -293,16 +300,27 @@ program poisson_on_cube
       end if
 
 ! Number of elements in an edge of a subdomain and number of subdomains in an edge of the unit cube
-      if(command_argument_count().eq.3) then
+      nrhs               = 1
+      rhs_pattern_select = 1
+      if (command_argument_count().ge.3 .and. command_argument_count().le.5) then
          call get_command_argument(1,aux)
          read(aux,*) num_el_per_sub_edge
          call get_command_argument(2,aux)
          read(aux,*) num_sub_per_cube_edge
          call get_command_argument(3,aux)
          read(aux,*) nlevels
+         if (command_argument_count().ge.4) then
+            call get_command_argument(4,aux)
+            read(aux,*) nrhs
+         end if
+         if (command_argument_count().ge.5) then
+            call get_command_argument(5,aux)
+            read(aux,*) rhs_pattern_select
+         end if
       else
          if ( myid .eq. 0 ) then
-            write (*,'(a)') ' Usage: mpirun -np X ./poisson_on_cube NUM_EL_PER_SUB_EDGE NUM_SUB_PER_CUBE_EDGE NLEVELS'
+            write (*,'(a)') ' Usage: mpirun -np X ./poisson_on_cube NUM_EL_PER_SUB_EDGE NUM_SUB_PER_CUBE_EDGE NLEVELS'//&
+                            ' [NRHS] [RHS_PATTERN_SELECT]'
             call error(routine_name,'trouble getting problem sizes')
          end if
       end if
@@ -357,6 +375,7 @@ program poisson_on_cube
          write(*,*)'  number of DOF                    ndof =',ndof
          write(*,*)'  number of levels              nlevels =',nlevels
          write(*,*)'  number of subdomains in levels        =',nsublev
+         write(*,*)'  number of right-hand sides       nrhs =',nrhs
          write(*,*)'Characteristics of iterational process:'
          write(*,*)'  tolerance of error                tol =',tol
          write(*,*)'  maximum number of iterations    maxit =',maxit
@@ -430,16 +449,40 @@ program poisson_on_cube
                                      xyzs,lxyzs1,lxyzs2, &
                                      ifixs,lifixs, fixvs,lfixvs)
 
-         ! create local right hand side
-         lrhss = ndofs
+         ! create local right hand side(s) - NRHS stacked blocks, one per right-hand side,
+         ! block K (1-based) occupying rhss((K-1)*ndofs+1 : K*ndofs)
+         lrhss = ndofs*nrhs
          allocate(rhss(lrhss))
-         rhss = 1._kr * el_vol
-         ! erase right-hand side at the boundary
-         where (ifixs.gt.0) rhss = 0._kr
+         do irhs = 1,nrhs
+            ! pick one of 3 distinct patterns, cycling if nrhs > 3; when nrhs==1,
+            ! RHS_PATTERN_SELECT picks the single pattern (for baseline comparison runs)
+            if (nrhs == 1) then
+               ipattern = rhs_pattern_select
+            else
+               ipattern = mod(irhs-1,3) + 1
+            end if
+            select case (ipattern)
+            case (1)
+               ! pattern 1: constant unit source (the original single-RHS example)
+               rhss((irhs-1)*ndofs+1:irhs*ndofs) = 1._kr * el_vol
+            case (2)
+               ! pattern 2: linear ramp in x
+               rhss((irhs-1)*ndofs+1:irhs*ndofs) = el_vol * xyzs(:,1)
+            case (3)
+               ! pattern 3: quadratic bump centered at x=0.5
+               rhss((irhs-1)*ndofs+1:irhs*ndofs) = el_vol * (xyzs(:,1) - 0.5_kr)**2
+            case default
+               call error(routine_name,'Unknown RHS pattern:',ipattern)
+            end select
+         end do
+         ! erase right-hand side at the boundary, for every right-hand side block
+         do irhs = 1,nrhs
+            where (ifixs.gt.0) rhss((irhs-1)*ndofs+1:irhs*ndofs) = 0._kr
+         end do
          is_rhs_complete_int = 1
 
-         ! create local initial solution
-         lsols = ndofs
+         ! create local initial solution(s) - all zero, same NRHS stacking as rhss
+         lsols = ndofs*nrhs
          allocate(sols(lsols))
          sols = 0._kr
 
@@ -500,7 +543,7 @@ program poisson_on_cube
                                            isngns,lisngns, isvgvns,lisvgvns, isegns,lisegns, &
                                            xyzs,lxyzs1,lxyzs2, &
                                            ifixs,lifixs, fixvs,lfixvs, &
-                                           rhss,lrhss, is_rhs_complete_int, &
+                                           rhss,lrhss, nrhs, is_rhs_complete_int, &
                                            sols,lsols, &
                                            matrixtype, i_sparse, j_sparse, a_sparse, la, is_assembled_int, &
                                            user_constraints,luser_constraints1,luser_constraints2, &
@@ -553,11 +596,12 @@ program poisson_on_cube
          write (*,'(a)') 'Calling Krylov method ...'
          call flush(6)
       end if
+      allocate(condition_number_all(nrhs))
       call MPI_BARRIER(comm_all,ierr)
       call time_start
       ! call with setting of iterative properties
       call bddcml_solve(comm_all, krylov_method, tol,maxit,ndecrmax, recycling_int, max_number_of_stored_vectors, &
-                        num_iter, converged_reason, condition_number)
+                        num_iter, converged_reason, condition_number, condition_number_all)
       call MPI_BARRIER(comm_all,ierr)
       call time_end(t_krylov)
       if (myid.eq.0) then
@@ -568,13 +612,17 @@ program poisson_on_cube
          write(*,'(a)')          ' Output of PCG: =============='
          write(*,'(a,i7)')       ' Number of iterations: ', num_iter
          write(*,'(a,i1)')       ' Convergence reason:   ', converged_reason
-         if ( condition_number .ge. 0._kr ) then 
-            write(*,'(a,f11.3)') ' Condition number: ', condition_number
+         if ( condition_number .ge. 0._kr ) then
+            write(*,'(a,f11.3)') ' Condition number (worst over all RHS): ', condition_number
+            do irhs = 1,nrhs
+               write(*,'(a,i4,a,f11.3)') ' Condition number for RHS ', irhs, ': ', condition_number_all(irhs)
+            end do
          end if
          write(*,'(a)')          ' ============================='
          call flush(6)
       end if
 
+      allocate(normRn2_loc(nrhs), normL2_loc(nrhs), normLinf_loc(nrhs))
       normRn2_loc  = 0._kr
       normL2_loc   = 0._kr
       normLinf_loc = 0._kr
@@ -588,26 +636,29 @@ program poisson_on_cube
       end if
       do isub = sub2proc(myid+1), sub2proc(myid+2) - 1
 
-         ! download local solution
+         ! download local solution(s) - NRHS stacked blocks, same convention as rhss
          nnods    = (num_el_per_sub_edge+1)**ndim
          ndofs    = nnods
-         lsols = ndofs
+         lsols = ndofs*nrhs
          allocate(sols(lsols))
-         call bddcml_download_local_solution(isub, sols,lsols)
+         call bddcml_download_local_solution(isub, sols,lsols, nrhs)
 
-         ! compute norm of local solution
-         if (nsub > 1) then
-            if (just_direct_solve_int == 0) then
-               call bddcml_dotprod_subdomain( isub, sols,lsols, sols,lsols, normRn2_sub )
+         ! compute norm of local solution, for each right-hand side
+         do irhs = 1,nrhs
+            if (nsub > 1) then
+               if (just_direct_solve_int == 0) then
+                  call bddcml_dotprod_subdomain( isub, sols((irhs-1)*ndofs+1:irhs*ndofs),ndofs, &
+                                                 sols((irhs-1)*ndofs+1:irhs*ndofs),ndofs, normRn2_sub )
+               else
+                  ! cannot determine norm for solution by a direct solver
+                  normRn2_sub = 0._kr
+               end if
             else
-               ! cannot determine norm for solution by a direct solver
-               normRn2_sub = 0._kr
+               normRn2_sub = dot_product(sols((irhs-1)*ndofs+1:irhs*ndofs),sols((irhs-1)*ndofs+1:irhs*ndofs))
             end if
-         else
-            normRn2_sub = dot_product(sols,sols)
-         end if
-            
-         normRn2_loc = normRn2_loc + normRn2_sub
+
+            normRn2_loc(irhs) = normRn2_loc(irhs) + normRn2_sub
+         end do
 
          ! re-create mesh for subdomain
          nelems   = num_el_per_sub_edge**ndim
@@ -633,26 +684,32 @@ program poisson_on_cube
                                      xyzs,lxyzs1,lxyzs2, &
                                      ifixs,lifixs, fixvs,lfixvs)
 
-         ! compute L_2 norm of the solution
-         normL2_sub = 0._kr
-         indinets = 0
-         do ie = 1,nelems
-            ! number of nodes on element
-            nne = nnets(ie)
-            normL2_sub = normL2_sub + el_vol * sum(sols(inets(indinets+1:indinets+nne))) / nne
-            indinets = indinets + nne
+         ! compute L_2 norm of the solution, for each right-hand side
+         do irhs = 1,nrhs
+            normL2_sub = 0._kr
+            indinets = 0
+            do ie = 1,nelems
+               ! number of nodes on element
+               nne = nnets(ie)
+               normL2_sub = normL2_sub &
+                           + el_vol * sum(sols((irhs-1)*ndofs+inets(indinets+1:indinets+nne))) / nne
+               indinets = indinets + nne
+            end do
+            normL2_loc(irhs) = normL2_loc(irhs) + normL2_sub
          end do
-         normL2_loc = normL2_loc + normL2_sub
 
-         ! find maximum of the solution
-         normLinf_loc = max(normLinf_loc,maxval(sols))
+         ! find maximum of the solution, for each right-hand side
+         do irhs = 1,nrhs
+            normLinf_loc(irhs) = max(normLinf_loc(irhs),maxval(sols((irhs-1)*ndofs+1:irhs*ndofs)))
+         end do
 
          if (export_solution) then
+            ! export only the first right-hand side's solution
             call export_vtu_file_with_solution(output_file_prefix, &
                                                isub, nelems, nnods, &
                                                inets,linets, nnets,lnnets, &
                                                xyzs,lxyzs1,lxyzs2, &
-                                               sols,lsols)
+                                               sols(1:ndofs),ndofs)
          end if
          deallocate(inets,nnets,nndfs,isegns,isngns,isvgvns)
          deallocate(xyzs)
@@ -676,29 +733,30 @@ program poisson_on_cube
          call flush(6)
       end if
 
+      allocate(normRn2(nrhs), normRn_sol(nrhs))
+      allocate(normL2_sol(nrhs))
+      allocate(normLinf_sol(nrhs))
+
       ! find global R^n norm of solution
-      call MPI_ALLREDUCE(normRn2_loc, normRn2, 1, MPI_DOUBLE_PRECISION, MPI_SUM, comm_all, ierr)
+      call MPI_ALLREDUCE(normRn2_loc, normRn2, nrhs, MPI_DOUBLE_PRECISION, MPI_SUM, comm_all, ierr)
       normRn_sol = sqrt( normRn2 )
-      if (myid.eq.0) then
-      end if
 
       ! find global L_2 norm of solution
-      call MPI_ALLREDUCE(normL2_loc, normL2_sol, 1, MPI_DOUBLE_PRECISION, MPI_SUM, comm_all, ierr)
-      if (myid.eq.0) then
-      end if
+      call MPI_ALLREDUCE(normL2_loc, normL2_sol, nrhs, MPI_DOUBLE_PRECISION, MPI_SUM, comm_all, ierr)
 
       ! find global L_inf norm of solution
-      call MPI_ALLREDUCE(normLinf_loc, normLinf_sol, 1, MPI_DOUBLE_PRECISION, MPI_MAX, comm_all, ierr)
+      call MPI_ALLREDUCE(normLinf_loc, normLinf_sol, nrhs, MPI_DOUBLE_PRECISION, MPI_MAX, comm_all, ierr)
+
       if (myid.eq.0) then
-      end if
-      if (myid.eq.0) then
-         write(*,'(a)') ' Solution properties========'
-         write(*,'(a,f15.10)') ' L_2 norm:   ', normL2_sol
-         write(*,'(a,f15.10)') ' L_inf norm: ', normLinf_sol
-         if (just_direct_solve_int == 0) then
-            write(*,'(a,f15.10)') ' R^n norm:   ', normRn_sol
-         end if
-         write(*,'(a)') ' ==========================='
+         do irhs = 1,nrhs
+            write(*,'(a,i4,a)') ' Solution properties for RHS ', irhs, ' ========'
+            write(*,'(a,f15.10)') ' L_2 norm:   ', normL2_sol(irhs)
+            write(*,'(a,f15.10)') ' L_inf norm: ', normLinf_sol(irhs)
+            if (just_direct_solve_int == 0) then
+               write(*,'(a,f15.10)') ' R^n norm:   ', normRn_sol(irhs)
+            end if
+            write(*,'(a)') ' ==========================='
+         end do
       end if
 
       call MPI_BARRIER(comm_all,ierr)
@@ -711,6 +769,7 @@ program poisson_on_cube
          write(*,'(a,f11.3,a)') '  loading           ',t_load, ' s'
          write(*,'(a,f11.3,a)') '  pc_setup          ',t_pc_setup, ' s'
          write(*,'(a,f11.3,a)') '  Krylov method     ',t_krylov, ' s'
+         write(*,'(a,f11.3,a)') '  Krylov method/rhs ',t_krylov/nrhs, ' s'
          write(*,'(a)')         '  _______________________________'
          write(*,'(a,f11.3,a)') '  total             ',t_total,    ' s'
          write(*,'(a)')         ' ================================'

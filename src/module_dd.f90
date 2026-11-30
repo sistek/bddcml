@@ -363,20 +363,26 @@ module module_dd
          ! embedded into global coarse matrix by array INDROWC
 
          ! arrays connected to iterative methods
+         ! NRHS - number of right-hand sides stacked (flattened) in RHS/FIXV/G/SOLO/SOL below.
+         ! For NRHS > 1, each of these arrays holds NRHS blocks of its natural single-RHS length
+         ! concatenated one after another (column k occupies indices (k-1)*n+1 : k*n), matching the
+         ! flattened (n,ncol) convention already used by DD_SOLVE_AUG/DD_MULTIPLY_BY_SCHUR. IFIX is
+         ! NOT affected - which DOFs are fixed is shared by all right-hand sides.
+         integer :: nrhs = 1
          logical :: is_rhs_loaded = .false.
          logical :: is_rhs_complete = .true. ! if TRUE, the solver weights the RHS before using it to manage repeated entries
-         integer ::             lrhs         ! length of RHS array
-         real(kr),allocatable :: rhs(:)      ! RHS array - right hand side restricted to subdomain
+         integer ::             lrhs         ! length of RHS array (= ndof * nrhs)
+         real(kr),allocatable :: rhs(:)      ! RHS array - right hand side(s) restricted to subdomain
          logical :: is_reduced_rhs_loaded = .false.
-         integer ::             lg           ! length of G array
-         real(kr),allocatable :: g(:)        ! condensed right hand side on subdomain 
+         integer ::             lg           ! length of G array (= ndofi * nrhs)
+         real(kr),allocatable :: g(:)        ! condensed right hand side(s) on subdomain
          logical :: is_interior_solution_loaded = .false.
          integer ::             lsolo
-         real(kr),allocatable :: solo(:)     ! array of solution at interior of subdomain
+         real(kr),allocatable :: solo(:)     ! array of solution(s) at interior of subdomain (ndofo * nrhs)
 
          logical :: is_solution_loaded = .false.
-         integer ::             lsol         
-         real(kr),allocatable :: sol(:)      ! array of solution restricted to subdomain
+         integer ::             lsol
+         real(kr),allocatable :: sol(:)      ! array of solution(s) restricted to subdomain (ndof * nrhs)
 
       end type subdomain_type
 
@@ -810,7 +816,7 @@ subroutine dd_read_matrix_from_file(sub,matrixtype,problemname)
       if (sub%is_bc_present) then
          ndof =  sub%ndof
          if (sub%is_bc_nonzero) then
-            lbc = ndof
+            lbc = ndof * sub%nrhs
             allocate(bc(lbc))
          else
             lbc = 0
@@ -1131,6 +1137,7 @@ subroutine dd_fix_constraints(suba,lsuba, comm_all, sub2proc,lsub2proc,indexsub,
 
       logical,parameter :: store_fixed_rows = .true.
       integer :: la_fixed
+      integer :: nrhs_use, nfixv, icol, offbc, offfixv
 
       ! find if any nonzero BC is present
       is_bc_present_loc = .false.
@@ -1154,9 +1161,12 @@ subroutine dd_fix_constraints(suba,lsuba, comm_all, sub2proc,lsub2proc,indexsub,
 
          ! eliminate boundary conditions
          ndofs =  suba(isub_loc)%ndof
+         nrhs_use = suba(isub_loc)%nrhs
+         nfixv = 1
+         if (suba(isub_loc)%lifix.gt.0) nfixv = suba(isub_loc)%lfixv / suba(isub_loc)%lifix
 
          if (is_bc_present) then
-            lbc = ndofs
+            lbc = ndofs * nrhs_use
             allocate(bc(lbc))
             bc(:) = 0._kr
          end if
@@ -1168,23 +1178,27 @@ subroutine dd_fix_constraints(suba,lsuba, comm_all, sub2proc,lsub2proc,indexsub,
                call sm_vec_mult(suba(isub_loc)%matrixtype, suba(isub_loc)%nnza_fixed, &
                                 suba(isub_loc)%i_a_fixed_sparse, &
                                 suba(isub_loc)%j_a_fixed_sparse, &
-                                suba(isub_loc)%a_fixed_sparse, & 
+                                suba(isub_loc)%a_fixed_sparse, &
                                 suba(isub_loc)%la_fixed, &
                                 suba(isub_loc)%fixv,suba(isub_loc)%lfixv, &
-                                bc,lbc)
+                                bc,lbc, ncol=nrhs_use)
                ! flip sign
                bc = -bc
 
-               ! correct entries on diagonal
+               ! correct entries on diagonal, for each right-hand side
                do ia = 1,suba(isub_loc)%nnza
                   if (suba(isub_loc)%i_a_sparse(ia).eq.suba(isub_loc)%j_a_sparse(ia)) then
                      irow  = suba(isub_loc)%i_a_sparse(ia)
                      if (size(suba(isub_loc)%ifix).gt.0) then
                         if (suba(isub_loc)%ifix(irow).gt.0) then
                            aval     = suba(isub_loc)%a_sparse(ia)
-                           fixedval = suba(isub_loc)%fixv(irow)
+                           do icol = 1,nrhs_use
+                              offbc = (icol-1)*ndofs
+                              offfixv = (min(icol,nfixv)-1)*suba(isub_loc)%lifix
+                              fixedval = suba(isub_loc)%fixv(offfixv+irow)
 
-                           bc(irow) = aval*fixedval
+                              bc(offbc+irow) = aval*fixedval
+                           end do
                         end if
                      end if
                   end if
@@ -1230,11 +1244,11 @@ subroutine dd_fix_constraints(suba,lsuba, comm_all, sub2proc,lsub2proc,indexsub,
 
          if (is_bc_present) then
             ndofis = suba(isub_loc)%ndofi
-            lbci = ndofis
+            lbci = ndofis * nrhs_use
             allocate(bci(lbci))
             bci(:) = 0._kr
-            call dd_map_sub_to_subi(suba(isub_loc), bc,lbc, bci,lbci) 
-            call dd_comm_upload(suba(isub_loc), bci,lbci) 
+            call dd_map_sub_to_subi(suba(isub_loc), bc,lbc, bci,lbci, nrhs_use)
+            call dd_comm_upload(suba(isub_loc), bci,lbci, nrhs_use)
             call dd_load_eliminated_bc(suba(isub_loc), bc,lbc)
             deallocate(bci)
             deallocate(bc)
@@ -1250,13 +1264,14 @@ subroutine dd_fix_constraints(suba,lsuba, comm_all, sub2proc,lsub2proc,indexsub,
             isub = indexsub(isub_loc)
 
             ndofis = suba(isub_loc)%ndofi
-            lbci = ndofis
+            nrhs_use = suba(isub_loc)%nrhs
+            lbci = ndofis * nrhs_use
             allocate(bci(lbci))
             bci(:) = 0._kr
 
-            call dd_comm_download(suba(isub_loc), bci,lbci) 
+            call dd_comm_download(suba(isub_loc), bci,lbci, nrhs_use)
             ! add correction from neighbours
-            call dd_map_subi_to_sub(suba(isub_loc), bci,lbci, suba(isub_loc)%bc,suba(isub_loc)%lbc) 
+            call dd_map_subi_to_sub(suba(isub_loc), bci,lbci, suba(isub_loc)%bc,suba(isub_loc)%lbc, nrhs_use)
 
             deallocate(bci)
 
@@ -1735,7 +1750,7 @@ subroutine dd_gather_matrix(suba,lsuba, elma,lelma, comm_all,nsub,nelem,matrixty
          if (suba(isub_loc)%is_bc_present) then
             ndofs =  suba(isub_loc)%ndof
             if (suba(isub_loc)%is_bc_nonzero) then
-               lbc = ndofs
+               lbc = ndofs * suba(isub_loc)%nrhs
                allocate(bc(lbc))
             else
                lbc = 0
@@ -2990,10 +3005,35 @@ subroutine dd_upload_sub_globs(sub, nglob, &
 
 end subroutine
 
+!*****************************************************************
+subroutine dd_set_or_check_nrhs(sub, nrhs, caller_name)
+!*****************************************************************
+! Helper for DD_UPLOAD_BC/DD_UPLOAD_RHS/DD_UPLOAD_SOLUTION: record the
+! number of right-hand sides NRHS on first use, or check it is consistent
+! with a value already recorded by an earlier upload call in this session.
+      use module_utils
+      implicit none
+
+      type(subdomain_type),intent(inout) :: sub
+      integer,intent(in) :: nrhs
+      character(*),intent(in) :: caller_name
+
+      logical :: something_already_loaded
+
+      something_already_loaded = sub%is_rhs_loaded .or. sub%is_solution_loaded .or. sub%is_bc_loaded
+      if (something_already_loaded .and. sub%nrhs .ne. nrhs) then
+         call error(caller_name,'NRHS is inconsistent with a previous upload call for subdomain:',sub%isub)
+      end if
+      sub%nrhs = nrhs
+
+end subroutine
+
 !***************************************************
-subroutine dd_upload_bc(sub, ifix,lifix, fixv,lfixv)
+subroutine dd_upload_bc(sub, ifix,lifix, fixv,lfixv, nrhs)
 !***************************************************
 ! Subroutine for loading boundary conditions on subdomain
+! FIXV may carry NRHS stacked blocks (one Dirichlet-value set per right-hand
+! side); IFIX (which DOFs are fixed) is always shared, length LIFIX.
       use module_utils
       implicit none
 
@@ -3003,11 +3043,17 @@ subroutine dd_upload_bc(sub, ifix,lifix, fixv,lfixv)
       integer,intent(in) ::  ifix(lifix)
       integer,intent(in) :: lfixv
       real(kr),intent(in)::  fixv(lfixv)
+      integer,intent(in),optional :: nrhs
 
       ! local vars
       character(*),parameter:: routine_name = 'DD_UPLOAD_BC'
       integer :: i
+      integer :: nrhs_use
       logical :: import_bc
+
+      nrhs_use = 1
+      if (present(nrhs)) nrhs_use = nrhs
+      call dd_set_or_check_nrhs(sub, nrhs_use, routine_name)
 
       if (any(ifix.ne.0)) then
          if (.not. sub%is_bc_loaded) then
@@ -3069,9 +3115,10 @@ subroutine dd_upload_bc(sub, ifix,lifix, fixv,lfixv)
 end subroutine
 
 !*******************************************************
-subroutine dd_upload_rhs(sub, rhs,lrhs, is_rhs_complete)
+subroutine dd_upload_rhs(sub, rhs,lrhs, is_rhs_complete, nrhs)
 !*******************************************************
 ! Subroutine for initialization of subdomain right hand side
+! RHS may carry NRHS stacked blocks (see the NRHS field of subdomain_type).
       use module_utils
       implicit none
 
@@ -3080,10 +3127,16 @@ subroutine dd_upload_rhs(sub, rhs,lrhs, is_rhs_complete)
       integer,intent(in) :: lrhs
       real(kr),intent(in)::  rhs(lrhs)
       logical :: is_rhs_complete
+      integer,intent(in),optional :: nrhs
 
       ! local vars
       character(*),parameter:: routine_name = 'DD_UPLOAD_RHS'
       integer :: i
+      integer :: nrhs_use
+
+      nrhs_use = 1
+      if (present(nrhs)) nrhs_use = nrhs
+      call dd_set_or_check_nrhs(sub, nrhs_use, routine_name)
 
       ! is array allocated?
       if (.not.allocated(sub%rhs)) then
@@ -3108,9 +3161,10 @@ subroutine dd_upload_rhs(sub, rhs,lrhs, is_rhs_complete)
 end subroutine
 
 !******************************************************
-subroutine dd_upload_interior_solution(sub, solo,lsolo)
+subroutine dd_upload_interior_solution(sub, solo,lsolo, nrhs)
 !******************************************************
 ! Subroutine for uploading interior solution to subdomain structure
+! SOLO may carry NRHS stacked blocks of length LSOLO/NRHS.
       use module_utils
       implicit none
 
@@ -3118,11 +3172,15 @@ subroutine dd_upload_interior_solution(sub, solo,lsolo)
       type(subdomain_type),intent(inout) :: sub
       integer,intent(in) :: lsolo
       real(kr),intent(in)::  solo(lsolo)
+      integer,intent(in),optional :: nrhs
 
       ! local vars
       character(*),parameter:: routine_name = 'DD_UPLOAD_INTERIOR_SOLUTION'
       integer :: i
-      integer :: ndofo
+      integer :: ndofo, nrhs_use
+
+      nrhs_use = 1
+      if (present(nrhs)) nrhs_use = nrhs
 
       ! check prerequisites
       if (.not. sub%is_interface_loaded) then
@@ -3131,20 +3189,19 @@ subroutine dd_upload_interior_solution(sub, solo,lsolo)
 
       ndofo = sub%ndofo
       ! check dimension
-      if (lsolo.ne.ndofo) then
+      if (lsolo.ne.ndofo*nrhs_use) then
          call error(routine_name,'Array SOLO dimension mismatch.')
       end if
 
       ! is array allocated?
+      if (allocated(sub%solo)) then
+         if (lsolo.ne.sub%lsolo) then
+            deallocate(sub%solo)
+         end if
+      end if
       if (.not.allocated(sub%solo)) then
-         ! if not, allocate it
          sub%lsolo = lsolo
          allocate(sub%solo(lsolo))
-      else
-         ! if yes, check that it is allocated to correct dimension
-         if (lsolo.ne.sub%lsolo) then
-            call error(routine_name,'Dimension of subdomain SOLO mismatch for subdomain:',sub%isub)
-         end if
       end if
       do i = 1,lsolo
          sub%solo(i) = solo(i)
@@ -3155,9 +3212,10 @@ subroutine dd_upload_interior_solution(sub, solo,lsolo)
 end subroutine
 
 !*******************************************
-subroutine dd_upload_solution(sub, sol,lsol)
+subroutine dd_upload_solution(sub, sol,lsol, nrhs)
 !*******************************************
 ! Subroutine for uploading solution to subdomain structure
+! SOL may carry NRHS stacked blocks (see the NRHS field of subdomain_type).
       use module_utils
       implicit none
 
@@ -3165,20 +3223,26 @@ subroutine dd_upload_solution(sub, sol,lsol)
       type(subdomain_type),intent(inout) :: sub
       integer,intent(in) :: lsol
       real(kr),intent(in)::  sol(lsol)
+      integer,intent(in),optional :: nrhs
 
       ! local vars
       character(*),parameter:: routine_name = 'DD_UPLOAD_SOLUTION'
       integer :: i
       integer :: ndof
+      integer :: nrhs_use
 
       ! check prerequisites
       if (.not. sub%is_initialized) then
          call error( routine_name,'Not initialized subdomain: ',sub%isub)
       end if
 
+      nrhs_use = 1
+      if (present(nrhs)) nrhs_use = nrhs
+      call dd_set_or_check_nrhs(sub, nrhs_use, routine_name)
+
       ndof = sub%ndof
       ! check dimension
-      if (lsol.ne.ndof) then
+      if (lsol.ne.ndof*nrhs_use) then
          call error(routine_name,'Array SOL dimension mismatch.')
       end if
 
@@ -3343,9 +3407,10 @@ subroutine dd_upload_sub_dof_data(sub, dof_data,ldof_data)
 end subroutine
 
 !*********************************************
-subroutine dd_download_solution(sub, sol,lsol)
+subroutine dd_download_solution(sub, sol,lsol, nrhs)
 !*********************************************
 ! Subroutine for downloading solution from subdomain structure
+! SOL may carry NRHS stacked blocks (see the NRHS field of subdomain_type).
       use module_utils
       implicit none
 
@@ -3354,11 +3419,15 @@ subroutine dd_download_solution(sub, sol,lsol)
 ! Subdomain solution
       integer,intent(in) ::  lsol
       real(kr),intent(out)::  sol(lsol)
+      integer,intent(in),optional :: nrhs
 
       ! local vars
       character(*),parameter:: routine_name = 'DD_DOWNLOAD_SOLUTION'
       integer :: i
-      integer :: ndof
+      integer :: ndof, nrhs_use
+
+      nrhs_use = 1
+      if (present(nrhs)) nrhs_use = nrhs
 
       ! check prerequisites
       if (.not. sub%is_solution_loaded) then
@@ -3367,7 +3436,7 @@ subroutine dd_download_solution(sub, sol,lsol)
 
       ndof = sub%ndof
       ! check dimension
-      if (lsol.ne.ndof) then
+      if (lsol.ne.ndof*nrhs_use) then
          call error(routine_name,'Array SOL dimension mismatch.')
       end if
 
@@ -3413,9 +3482,11 @@ subroutine dd_download_reactions(sub, rea,lrea)
 end subroutine
 
 !*************************************************
-subroutine dd_add_interior_solution(sub, sol,lsol)
+subroutine dd_add_interior_solution(sub, sol,lsol, nrhs)
 !*************************************************
 ! Subroutine for adding interior solution (stored inside structure) to subdomain solution
+! SOL may carry NRHS stacked blocks of length LSOL/NRHS; SUB%SOLO already
+! carries the same number of blocks (see the NRHS field of subdomain_type).
       use module_utils
       implicit none
 
@@ -3423,11 +3494,15 @@ subroutine dd_add_interior_solution(sub, sol,lsol)
       type(subdomain_type),intent(inout) :: sub
       integer,intent(in) ::    lsol
       real(kr),intent(inout)::  sol(lsol)
+      integer,intent(in),optional :: nrhs
 
       ! local vars
       character(*),parameter:: routine_name = 'DD_ADD_INTERIOR_SOLUTION'
-      integer :: i, ind
-      integer :: ndof, ndofo
+      integer :: i, ind, icol, offd, offo
+      integer :: ndof, ndofo, nrhs_use
+
+      nrhs_use = 1
+      if (present(nrhs)) nrhs_use = nrhs
 
       ! check prerequisites
       if (.not. sub%is_interior_solution_loaded) then
@@ -3437,22 +3512,28 @@ subroutine dd_add_interior_solution(sub, sol,lsol)
       ndof  = sub%ndof
 
       ! check dimension
-      if (lsol.ne.ndof) then
+      if (lsol.ne.ndof*nrhs_use) then
          call error(routine_name,'Array SOL dimension mismatch.')
       end if
 
       ndofo = sub%ndofo
-      do i = 1,ndofo
-         ind = sub%iovsvn(i)
-         sol(ind) = sol(ind) + sub%solo(i)
+      do icol = 1,nrhs_use
+         offd = (icol-1)*ndof
+         offo = (icol-1)*ndofo
+         do i = 1,ndofo
+            ind = sub%iovsvn(i)
+            sol(offd+ind) = sol(offd+ind) + sub%solo(offo+i)
+         end do
       end do
 
 end subroutine
 
 !**********************************
-subroutine dd_fix_bc(sub, vec,lvec)
+subroutine dd_fix_bc(sub, vec,lvec, nrhs)
 !**********************************
 ! Subroutine for enforcing Dirichlet boundary conditions in vector VEC
+! VEC may carry NRHS stacked blocks of length LVEC/NRHS; IFIX (shared) marks
+! the fixed DOFs in every block, FIXV may carry its own NRHS stacked values.
       use module_utils
       implicit none
 
@@ -3460,6 +3541,13 @@ subroutine dd_fix_bc(sub, vec,lvec)
       type(subdomain_type),intent(in) :: sub
       integer,intent(in) ::    lvec
       real(kr),intent(inout)::  vec(lvec)
+      integer,intent(in),optional :: nrhs
+
+      ! local vars
+      integer :: nrhs_use, icol, n, nfixv, offv, offf
+
+      nrhs_use = 1
+      if (present(nrhs)) nrhs_use = nrhs
 
       ! check if there are nonzero BC at subdomain
       if (.not. sub%is_bc_present) then
@@ -3469,22 +3557,30 @@ subroutine dd_fix_bc(sub, vec,lvec)
          call error('DD_FIX_BC','BC not yet loaded')
       end if
       ! check size
-      if (sub%lifix .gt. 0 .and. sub%lifix .ne. lvec) then
+      n = lvec / nrhs_use
+      if (sub%lifix .gt. 0 .and. sub%lifix .ne. n) then
          write(*,*) 'DD_FIX_BC: Vector size mismatch for subdomain ',sub%isub
          call error_exit
       end if
 
-      ! enforce boundary conditions
+      ! enforce boundary conditions, for each right-hand side (FIXV may carry
+      ! its own NRHS blocks, or be shared - a single block repeated NRHS_USE times)
       if (sub%lifix .gt. 0) then
-         where (sub%ifix .ne. 0) vec = sub%fixv
+         nfixv = sub%lfixv / sub%lifix
+         do icol = 1,nrhs_use
+            offv = (icol-1)*n
+            offf = (min(icol,nfixv)-1)*sub%lifix
+            where (sub%ifix .ne. 0) vec(offv+1:offv+n) = sub%fixv(offf+1:offf+sub%lifix)
+         end do
       end if
 
 end subroutine
 
 !*************************************************
-subroutine dd_fix_bc_interface_dual(sub, vec,lvec)
+subroutine dd_fix_bc_interface_dual(sub, vec,lvec, nrhs)
 !*************************************************
 ! Subroutine for enforcing Dirichlet boundary conditions in interface residual vector
+! VEC may carry NRHS stacked blocks of length LVEC/NRHS (same BC mask applied to each).
       use module_utils
       implicit none
 
@@ -3492,10 +3588,14 @@ subroutine dd_fix_bc_interface_dual(sub, vec,lvec)
       type(subdomain_type),intent(in) :: sub
       integer,intent(in) ::    lvec
       real(kr),intent(inout)::  vec(lvec)
+      integer,intent(in),optional :: nrhs
 
       ! local vars
       integer :: ndofi
-      integer :: i, ind
+      integer :: i, ind, icol, nrhs_use, off
+
+      nrhs_use = 1
+      if (present(nrhs)) nrhs_use = nrhs
 
       ! check if there are nonzero BC at subdomain
       if (.not. sub%is_bc_present) then
@@ -3503,27 +3603,31 @@ subroutine dd_fix_bc_interface_dual(sub, vec,lvec)
       end if
       ! check size
       ndofi = sub%ndofi
-      if (ndofi .ne. lvec) then
+      if (ndofi .ne. lvec/nrhs_use) then
          write(*,*) 'DD_FIX_BC_INTERFACE_DUAL: Vector size mismatch: ',sub%isub
          call error_exit
       end if
 
-      ! enforce boundary conditions
+      ! enforce boundary conditions, for each right-hand side
       if (sub%lifix.gt.0) then
-         do i = 1,ndofi
-            ind = sub%iivsvn(i)
-            if (sub%ifix(ind) .ne. 0) then
-               vec(i) = 0._kr
-            end if
+         do icol = 1,nrhs_use
+            off = (icol-1)*ndofi
+            do i = 1,ndofi
+               ind = sub%iivsvn(i)
+               if (sub%ifix(ind) .ne. 0) then
+                  vec(off+i) = 0._kr
+               end if
+            end do
          end do
       end if
 
 end subroutine
 
 !*******************************************************
-subroutine dd_map_sub_to_subi(sub, vec,lvec, veci,lveci)
+subroutine dd_map_sub_to_subi(sub, vec,lvec, veci,lveci, nrhs)
 !*******************************************************
 ! Subroutine that maps subdomain vector to interface vector
+! VEC/VECI may carry NRHS stacked blocks (lengths LVEC/NRHS, LVECI/NRHS).
       use module_utils
       implicit none
 
@@ -3535,10 +3639,14 @@ subroutine dd_map_sub_to_subi(sub, vec,lvec, veci,lveci)
 
       integer,intent(in)  ::  lveci
       real(kr),intent(out) ::  veci(lveci)
+      integer,intent(in),optional :: nrhs
 
       ! local vars
-      integer :: i, ind
-      integer :: ndofi, ndof
+      integer :: i, ind, icol, offv, offvi
+      integer :: ndofi, ndof, nrhs_use
+
+      nrhs_use = 1
+      if (present(nrhs)) nrhs_use = nrhs
 
       ! check if mesh is loaded
       if (.not. sub%is_interface_loaded) then
@@ -3551,15 +3659,19 @@ subroutine dd_map_sub_to_subi(sub, vec,lvec, veci,lveci)
       ndofi = sub%ndofi
 
       ! check dimensions
-      if (lvec .ne. ndof .or. lveci .ne. ndofi) then
+      if (lvec .ne. ndof*nrhs_use .or. lveci .ne. ndofi*nrhs_use) then
          write(*,*) 'DD_MAP_SUB_TO_SUBI: Vectors size mismatch, isub : ',sub%isub
          call error_exit
       end if
 
-      do i = 1,ndofi
-         ind = sub%iivsvn(i)
+      do icol = 1,nrhs_use
+         offv  = (icol-1)*ndof
+         offvi = (icol-1)*ndofi
+         do i = 1,ndofi
+            ind = sub%iivsvn(i)
 
-         veci(i) = vec(ind)
+            veci(offvi+i) = vec(offv+ind)
+         end do
       end do
 
 end subroutine
@@ -3654,9 +3766,10 @@ subroutine dd_map_glob_to_sub_int(sub, ivec,livec, ivecs,livecs)
 end subroutine
 
 !************************************************************
-subroutine dd_map_glob_to_sub_real(sub, vec,lvec, vecs,lvecs)
+subroutine dd_map_glob_to_sub_real(sub, vec,lvec, vecs,lvecs, ncol)
 !************************************************************
 ! Subroutine that maps global vector of REALs to subdomain vector
+! VEC/VECS may carry NCOL stacked blocks (lengths LVEC/NCOL, LVECS/NCOL).
       use module_utils
       implicit none
 
@@ -3670,10 +3783,14 @@ subroutine dd_map_glob_to_sub_real(sub, vec,lvec, vecs,lvecs)
       ! subdomain array
       integer,intent(in)  ::  lvecs
       real(kr),intent(out) ::  vecs(lvecs)
+      integer,intent(in),optional :: ncol
 
       ! local vars
-      integer :: i, ind
-      integer :: ndofs
+      integer :: i, ind, icol, offs, offg
+      integer :: ndofs, ncol_use
+
+      ncol_use = 1
+      if (present(ncol)) ncol_use = ncol
 
       ! check if mesh is loaded
       if (.not. sub%is_mesh_loaded) then
@@ -3685,23 +3802,28 @@ subroutine dd_map_glob_to_sub_real(sub, vec,lvec, vecs,lvecs)
       ndofs = sub%ndof
 
       ! check dimensions
-      if (lvecs .ne. ndofs) then
+      if (lvecs .ne. ndofs*ncol_use) then
          write(*,*) 'DD_MAP_GLOB_TO_SUB_REAL: Vectors size mismatch for subdomain ',sub%isub
          call error_exit
       end if
 
-      do i = 1,ndofs
-         ind = sub%isvgvn(i)
+      do icol = 1,ncol_use
+         offs = (icol-1)*ndofs
+         offg = (icol-1)*(lvec/ncol_use)
+         do i = 1,ndofs
+            ind = sub%isvgvn(i)
 
-         vecs(i) = vec(ind)
+            vecs(offs+i) = vec(offg+ind)
+         end do
       end do
 
 end subroutine
 
 !*******************************************************
-subroutine dd_map_sub_to_glob(sub, vecs,lvecs, vec,lvec)
+subroutine dd_map_sub_to_glob(sub, vecs,lvecs, vec,lvec, ncol)
 !*******************************************************
 ! Subroutine that maps subdomain vector to global vector
+! VECS/VEC may carry NCOL stacked blocks (lengths LVECS/NCOL, LVEC/NCOL).
       use module_utils
       implicit none
 
@@ -3715,10 +3837,14 @@ subroutine dd_map_sub_to_glob(sub, vecs,lvecs, vec,lvec)
       ! global array
       integer,intent(in)  ::   lvec
       real(kr),intent(inout) :: vec(lvec)
+      integer,intent(in),optional :: ncol
 
       ! local vars
-      integer :: i, ind
-      integer :: ndofs
+      integer :: i, ind, icol, offs, offg
+      integer :: ndofs, ncol_use
+
+      ncol_use = 1
+      if (present(ncol)) ncol_use = ncol
 
       ! check if mesh is loaded
       if (.not. sub%is_mesh_loaded) then
@@ -3730,23 +3856,28 @@ subroutine dd_map_sub_to_glob(sub, vecs,lvecs, vec,lvec)
       ndofs = sub%ndof
 
       ! check dimensions
-      if (lvecs .ne. ndofs) then
+      if (lvecs .ne. ndofs*ncol_use) then
          write(*,*) 'DD_MAP_SUB_TO_GLOB: Vectors size mismatch, isub : ',sub%isub
          call error_exit
       end if
 
-      do i = 1,ndofs
-         ind = sub%isvgvn(i)
+      do icol = 1,ncol_use
+         offs = (icol-1)*ndofs
+         offg = (icol-1)*(lvec/ncol_use)
+         do i = 1,ndofs
+            ind = sub%isvgvn(i)
 
-         vec(ind) = vec(ind) + vecs(i)
+            vec(offg+ind) = vec(offg+ind) + vecs(offs+i)
+         end do
       end do
 
 end subroutine
 
 !*******************************************************
-subroutine dd_map_subi_to_sub(sub, veci,lveci, vec,lvec)
+subroutine dd_map_subi_to_sub(sub, veci,lveci, vec,lvec, nrhs)
 !*******************************************************
 ! Subroutine that maps interface vector to subdomain vector
+! VEC/VECI may carry NRHS stacked blocks (lengths LVEC/NRHS, LVECI/NRHS).
       use module_utils
       implicit none
 
@@ -3758,10 +3889,14 @@ subroutine dd_map_subi_to_sub(sub, veci,lveci, vec,lvec)
 
       integer,intent(in)  ::  lvec
       real(kr),intent(out) ::  vec(lvec)
+      integer,intent(in),optional :: nrhs
 
       ! local vars
-      integer :: i, ind
-      integer :: ndofi, ndof
+      integer :: i, ind, icol, offv, offvi
+      integer :: ndofi, ndof, nrhs_use
+
+      nrhs_use = 1
+      if (present(nrhs)) nrhs_use = nrhs
 
       ! check pre
       if (.not. sub%is_interface_loaded) then
@@ -3774,23 +3909,28 @@ subroutine dd_map_subi_to_sub(sub, veci,lveci, vec,lvec)
       ndof  = sub%ndof
 
       ! check dimensions
-      if (lvec .ne. ndof .or. lveci .ne. ndofi) then
+      if (lvec .ne. ndof*nrhs_use .or. lveci .ne. ndofi*nrhs_use) then
          write(*,*) 'DD_MAP_SUBI_TO_SUB: Vectors size mismatch, isub : ',sub%isub
          call error_exit
       end if
 
-      do i = 1,ndofi
-         ind = sub%iivsvn(i)
+      do icol = 1,nrhs_use
+         offv  = (icol-1)*ndof
+         offvi = (icol-1)*ndofi
+         do i = 1,ndofi
+            ind = sub%iivsvn(i)
 
-         vec(ind) = vec(ind) + veci(i)
+            vec(offv+ind) = vec(offv+ind) + veci(offvi+i)
+         end do
       end do
 
 end subroutine
 
 !*******************************************************
-subroutine dd_map_sub_to_subo(sub, vec,lvec, veco,lveco)
+subroutine dd_map_sub_to_subo(sub, vec,lvec, veco,lveco, nrhs)
 !*******************************************************
 ! Subroutine that maps subdomain vector to interiOr vector
+! VEC/VECO may carry NRHS stacked blocks (lengths LVEC/NRHS, LVECO/NRHS).
       use module_utils
       implicit none
 
@@ -3802,10 +3942,14 @@ subroutine dd_map_sub_to_subo(sub, vec,lvec, veco,lveco)
 
       integer,intent(in)  ::  lveco
       real(kr),intent(out) ::  veco(lveco)
+      integer,intent(in),optional :: nrhs
 
       ! local vars
-      integer :: i, ind
-      integer :: ndofo, ndof
+      integer :: i, ind, icol, offv, offvo
+      integer :: ndofo, ndof, nrhs_use
+
+      nrhs_use = 1
+      if (present(nrhs)) nrhs_use = nrhs
 
       ! check pre
       if (.not. sub%is_interface_loaded) then
@@ -3818,23 +3962,28 @@ subroutine dd_map_sub_to_subo(sub, vec,lvec, veco,lveco)
       ndofo = sub%ndofo
 
       ! check dimensions
-      if (lvec .ne. ndof .or. lveco .ne. ndofo) then
+      if (lvec .ne. ndof*nrhs_use .or. lveco .ne. ndofo*nrhs_use) then
          write(*,*) 'DD_MAP_SUB_TO_SUB0: Vectors size mismatch, isub : ',sub%isub
          call error_exit
       end if
 
-      do i = 1,ndofo
-         ind = sub%iovsvn(i)
+      do icol = 1,nrhs_use
+         offv  = (icol-1)*ndof
+         offvo = (icol-1)*ndofo
+         do i = 1,ndofo
+            ind = sub%iovsvn(i)
 
-         veco(i) = vec(ind)
+            veco(offvo+i) = vec(offv+ind)
+         end do
       end do
 
 end subroutine
 
 !*******************************************************
-subroutine dd_map_subo_to_sub(sub, veco,lveco, vec,lvec)
+subroutine dd_map_subo_to_sub(sub, veco,lveco, vec,lvec, nrhs)
 !*******************************************************
 ! Subroutine that maps subdomain interiOr vector to subdomain vector
+! VEC/VECO may carry NRHS stacked blocks (lengths LVEC/NRHS, LVECO/NRHS).
       use module_utils
       implicit none
 
@@ -3846,11 +3995,15 @@ subroutine dd_map_subo_to_sub(sub, veco,lveco, vec,lvec)
 
       integer,intent(in)  ::  lvec
       real(kr),intent(out) ::  vec(lvec)
+      integer,intent(in),optional :: nrhs
 
       ! local vars
       character(*),parameter:: routine_name = 'DD_MAP_SUBO_TO_SUB'
-      integer :: i, ind
-      integer :: ndofo, ndof
+      integer :: i, ind, icol, offv, offvo
+      integer :: ndofo, ndof, nrhs_use
+
+      nrhs_use = 1
+      if (present(nrhs)) nrhs_use = nrhs
 
       ! check pre
       if (.not. sub%is_interface_loaded) then
@@ -3862,22 +4015,27 @@ subroutine dd_map_subo_to_sub(sub, veco,lveco, vec,lvec)
       ndofo = sub%ndofo
 
       ! check dimensions
-      if (lvec .ne. ndof .or. lveco .ne. ndofo) then
+      if (lvec .ne. ndof*nrhs_use .or. lveco .ne. ndofo*nrhs_use) then
          call error(routine_name,'Vectors size mismatch, isub : ',sub%isub)
       end if
 
-      do i = 1,ndofo
-         ind = sub%iovsvn(i)
+      do icol = 1,nrhs_use
+         offv  = (icol-1)*ndof
+         offvo = (icol-1)*ndofo
+         do i = 1,ndofo
+            ind = sub%iovsvn(i)
 
-         vec(ind) = vec(ind) + veco(i)
+            vec(offv+ind) = vec(offv+ind) + veco(offvo+i)
+         end do
       end do
 
 end subroutine
 
 !***************************************************************
-subroutine dd_map_subc_to_globc(sub, vecsc,lvecsc, vecgc,lvecgc)
+subroutine dd_map_subc_to_globc(sub, vecsc,lvecsc, vecgc,lvecgc, ncol)
 !***************************************************************
 ! Subroutine that maps subdomain coarse vector to global coarse vector
+! VECSC/VECGC may carry NCOL stacked blocks.
       use module_utils
       implicit none
 
@@ -3889,10 +4047,14 @@ subroutine dd_map_subc_to_globc(sub, vecsc,lvecsc, vecgc,lvecgc)
 
       integer,intent(in)  ::  lvecgc
       real(kr),intent(out) ::  vecgc(lvecgc)
+      integer,intent(in),optional :: ncol
 
       ! local vars
-      integer :: i, ind
-      integer :: ndofc
+      integer :: i, ind, icol, offsc, offgc
+      integer :: ndofc, ncol_use
+
+      ncol_use = 1
+      if (present(ncol)) ncol_use = ncol
 
       ! check if mesh is loaded
       if (.not. sub%is_c_loaded) then
@@ -3904,25 +4066,30 @@ subroutine dd_map_subc_to_globc(sub, vecsc,lvecsc, vecgc,lvecgc)
       ndofc = sub%ndofc
 
       ! check dimensions
-      if (lvecsc .ne. ndofc .or. maxval(sub%indrowc) .gt. lvecgc) then
+      if (lvecsc .ne. ndofc*ncol_use .or. maxval(sub%indrowc) .gt. lvecgc/ncol_use) then
          write(*,*) 'DD_MAP_SUBC_TO_GLOBC: Vectors size mismatch, isub : ',sub%isub
          call error_exit
       end if
 
-      ! embed the arrays
+      ! embed the arrays, for each right-hand side
       ! vecgc = vecgc + Rc_i * vecsc
-      do i = 1,ndofc
-         ind = sub%indrowc(i)
+      do icol = 1,ncol_use
+         offsc = (icol-1)*ndofc
+         offgc = (icol-1)*(lvecgc/ncol_use)
+         do i = 1,ndofc
+            ind = sub%indrowc(i)
 
-         vecgc(ind) = vecgc(ind) + vecsc(i)
+            vecgc(offgc+ind) = vecgc(offgc+ind) + vecsc(offsc+i)
+         end do
       end do
 
 end subroutine
 
 !***************************************************************
-subroutine dd_map_globc_to_subc(sub, vecgc,lvecgc, vecsc,lvecsc)
+subroutine dd_map_globc_to_subc(sub, vecgc,lvecgc, vecsc,lvecsc, ncol)
 !***************************************************************
 ! Subroutine that maps global coarse vector subdomain coarse vector to subdomain coarse vector
+! VECSC/VECGC may carry NCOL stacked blocks.
 
       use module_utils
       implicit none
@@ -3935,10 +4102,14 @@ subroutine dd_map_globc_to_subc(sub, vecgc,lvecgc, vecsc,lvecsc)
 
       integer,intent(in)  ::  lvecsc
       real(kr),intent(out) ::  vecsc(lvecsc)
+      integer,intent(in),optional :: ncol
 
       ! local vars
-      integer :: i, ind
-      integer :: ndofc
+      integer :: i, ind, icol, offsc, offgc
+      integer :: ndofc, ncol_use
+
+      ncol_use = 1
+      if (present(ncol)) ncol_use = ncol
 
       ! check if corse mesh is loaded
       if (.not. sub%is_c_loaded) then
@@ -3950,17 +4121,21 @@ subroutine dd_map_globc_to_subc(sub, vecgc,lvecgc, vecsc,lvecsc)
       ndofc = sub%ndofc
 
       ! check dimensions
-      if (lvecsc .ne. ndofc .or. maxval(sub%indrowc) .gt. lvecgc) then
+      if (lvecsc .ne. ndofc*ncol_use .or. maxval(sub%indrowc) .gt. lvecgc/ncol_use) then
          write(*,*) 'DD_MAP_SUBC_TO_GLOBC: Vectors size mismatch, isub : ',sub%isub
          call error_exit
       end if
 
-      ! embed the arrays
+      ! embed the arrays, for each right-hand side
       ! vecgc = vecgc + Rc_i * vecsc
-      do i = 1,ndofc
-         ind = sub%indrowc(i)
+      do icol = 1,ncol_use
+         offsc = (icol-1)*ndofc
+         offgc = (icol-1)*(lvecgc/ncol_use)
+         do i = 1,ndofc
+            ind = sub%indrowc(i)
 
-         vecsc(i) = vecgc(ind)
+            vecsc(offsc+i) = vecgc(offgc+ind)
+         end do
       end do
 
 end subroutine
@@ -6123,11 +6298,13 @@ subroutine dd_get_phisi(sub, phisi, lphisi1,lphisi2)
 end subroutine
 
 !*****************************************************
-subroutine dd_phisi_apply(sub, vec1,lvec1, vec2,lvec2)
+subroutine dd_phisi_apply(sub, vec1,lvec1, vec2,lvec2, ncol)
 !*****************************************************
 ! Subroutine for multiplication of vector VEC1 by PHISI matrix
 ! vec2 = phisi * vec1 + vec2
 ! phisi are coarse space basis functions on subdomain restricted to interface
+! VEC1/VEC2 may carry NCOL stacked blocks (lengths LVEC1/NCOL, LVEC2/NCOL);
+! applied column by column (no batched BLAS3 GEMM wrapper available yet).
 
       use module_densela
       use module_utils
@@ -6142,30 +6319,38 @@ subroutine dd_phisi_apply(sub, vec1,lvec1, vec2,lvec2)
       ! output vector
       integer,intent(in) ::  lvec2
       real(kr),intent(out) :: vec2(lvec2)
+      integer,intent(in),optional :: ncol
 
       ! local vars
       character(*),parameter:: routine_name = 'DD_PHISI_APPLY'
+      integer :: ncol_use, icol
+
+      ncol_use = 1
+      if (present(ncol)) ncol_use = ncol
 
       ! check the prerequisities
       if (.not.sub%is_phisi_prepared) then
          call error(routine_name, 'PHISI matrix not ready for sub: ', sub%isub)
       end if
       ! check dimensions
-      if (lvec1 .ne. sub%lphisi2 .or. lvec2 .ne. sub%lphisi1) then 
+      if (lvec1 .ne. sub%lphisi2*ncol_use .or. lvec2 .ne. sub%lphisi1*ncol_use) then
          call error(routine_name, 'Dimensions mismatch for sub:', sub%isub)
       end if
 
-      ! checking done, perform multiply by BLAS
-      call densela_gemv(DENSELA_LAPACK, 'N', sub%lphisi1, sub%lphisi2, 1._kr, sub%phisi, max(1,sub%lphisi1), &
-                        vec1, 1, 1._kr, vec2, 1)
+      ! checking done, perform multiply by BLAS, one column at a time
+      do icol = 1,ncol_use
+         call densela_gemv(DENSELA_LAPACK, 'N', sub%lphisi1, sub%lphisi2, 1._kr, sub%phisi, max(1,sub%lphisi1), &
+                           vec1((icol-1)*sub%lphisi2+1), 1, 1._kr, vec2((icol-1)*sub%lphisi1+1), 1)
+      end do
 end subroutine
 
 !****************************************************
-subroutine dd_phis_apply(sub, vec1,lvec1, vec2,lvec2)
+subroutine dd_phis_apply(sub, vec1,lvec1, vec2,lvec2, ncol)
 !****************************************************
 ! Subroutine for multiplication of vector VEC1 by PHIS matrix
 ! vec2 = phis * vec1 + vec2
 ! phis are coarse space basis functions on subdomain
+! VEC1/VEC2 may carry NCOL stacked blocks (lengths LVEC1/NCOL, LVEC2/NCOL).
 
       use module_densela
       use module_utils
@@ -6180,9 +6365,14 @@ subroutine dd_phis_apply(sub, vec1,lvec1, vec2,lvec2)
       ! output vector
       integer,intent(in) ::  lvec2
       real(kr),intent(out) :: vec2(lvec2)
+      integer,intent(in),optional :: ncol
 
       ! local vars
       character(*),parameter:: routine_name = 'DD_PHIS_APPLY'
+      integer :: ncol_use, icol
+
+      ncol_use = 1
+      if (present(ncol)) ncol_use = ncol
 
       ! check the prerequisities
       if (sub%is_degenerated) then
@@ -6192,21 +6382,24 @@ subroutine dd_phis_apply(sub, vec1,lvec1, vec2,lvec2)
          call error(routine_name, 'PHIS matrix not ready for sub: ', sub%isub)
       end if
       ! check dimensions
-      if (lvec1 .ne. sub%lphis2 .or. lvec2 .ne. sub%lphis1) then 
+      if (lvec1 .ne. sub%lphis2*ncol_use .or. lvec2 .ne. sub%lphis1*ncol_use) then
          call error(routine_name, 'Dimensions mismatch for sub:', sub%isub)
       end if
 
-      ! checking done, perform multiply by BLAS
-      call densela_gemv(DENSELA_LAPACK, 'N', sub%lphis1, sub%lphis2, 1._kr, sub%phis, max(1,sub%lphis1), &
-                        vec1, 1, 1._kr, vec2, 1)
+      ! checking done, perform multiply by BLAS, one column at a time
+      do icol = 1,ncol_use
+         call densela_gemv(DENSELA_LAPACK, 'N', sub%lphis1, sub%lphis2, 1._kr, sub%phis, max(1,sub%lphis1), &
+                           vec1((icol-1)*sub%lphis2+1), 1, 1._kr, vec2((icol-1)*sub%lphis1+1), 1)
+      end do
 end subroutine
 
 !**********************************************************
-subroutine dd_phisi_dual_apply(sub, vec1,lvec1, vec2,lvec2)
+subroutine dd_phisi_dual_apply(sub, vec1,lvec1, vec2,lvec2, ncol)
 !**********************************************************
 ! Subroutine for multiplication of vector VEC1 by PHISI matrix
 ! vec2 = phisi_dual^T * vec1 + vec2
 ! phisi_dual are dual coarse space basis functions on subdomain restricted to interface
+! VEC1/VEC2 may carry NCOL stacked blocks.
 
       use module_densela
       use module_utils
@@ -6221,21 +6414,26 @@ subroutine dd_phisi_dual_apply(sub, vec1,lvec1, vec2,lvec2)
       ! output vector
       integer,intent(in) ::  lvec2
       real(kr),intent(out) :: vec2(lvec2)
+      integer,intent(in),optional :: ncol
 
       ! local vars
       character(*),parameter:: routine_name = 'DD_PHISI_DUAL_APPLY'
+      integer :: ncol_use, icol, l1, l2
+
+      ncol_use = 1
+      if (present(ncol)) ncol_use = ncol
 
       ! check the prerequisities
       if (sub%is_degenerated) then
          return
       end if
       if ((sub%matrixtype .eq. 1 .or. sub%matrixtype .eq. 2) ) then
-          
+
          if ( .not.sub%is_phisi_prepared) then
             call error(routine_name, 'PHISI matrix not ready for sub: ', sub%isub)
          end if
          ! check dimensions
-         if (lvec1 .ne. sub%lphisi1 .or. lvec2 .ne. sub%lphisi2) then 
+         if (lvec1 .ne. sub%lphisi1*ncol_use .or. lvec2 .ne. sub%lphisi2*ncol_use) then
             call error(routine_name, 'Dimensions mismatch for sub:', sub%isub)
          end if
       else
@@ -6243,18 +6441,26 @@ subroutine dd_phisi_dual_apply(sub, vec1,lvec1, vec2,lvec2)
             call error(routine_name, 'PHISI_DUAL matrix not ready for sub: ', sub%isub)
          end if
          ! check dimensions
-         if (lvec1 .ne. sub%lphisi_dual1 .or. lvec2 .ne. sub%lphisi_dual2) then 
+         if (lvec1 .ne. sub%lphisi_dual1*ncol_use .or. lvec2 .ne. sub%lphisi_dual2*ncol_use) then
             call error(routine_name, 'Dimensions mismatch for sub:', sub%isub)
          end if
       end if
 
-      ! checking done, perform multiply by BLAS
+      ! checking done, perform multiply by BLAS, one column at a time
       if ((sub%matrixtype .eq. 1 .or. sub%matrixtype .eq. 2) ) then
-         call densela_gemv(DENSELA_LAPACK, 'T', sub%lphisi1, sub%lphisi2, 1._kr, &
-                           sub%phisi, max(1, sub%lphisi1), vec1, 1, 1._kr, vec2, 1)
+         l1 = sub%lphisi1
+         l2 = sub%lphisi2
+         do icol = 1,ncol_use
+            call densela_gemv(DENSELA_LAPACK, 'T', sub%lphisi1, sub%lphisi2, 1._kr, &
+                              sub%phisi, max(1, sub%lphisi1), vec1((icol-1)*l1+1), 1, 1._kr, vec2((icol-1)*l2+1), 1)
+         end do
       else
-         call densela_gemv(DENSELA_LAPACK, 'T', sub%lphisi_dual1, sub%lphisi_dual2, 1._kr, &
-                           sub%phisi_dual, max(1, sub%lphisi_dual1), vec1, 1, 1._kr, vec2, 1)
+         l1 = sub%lphisi_dual1
+         l2 = sub%lphisi_dual2
+         do icol = 1,ncol_use
+            call densela_gemv(DENSELA_LAPACK, 'T', sub%lphisi_dual1, sub%lphisi_dual2, 1._kr, &
+                              sub%phisi_dual, max(1, sub%lphisi_dual1), vec1((icol-1)*l1+1), 1, 1._kr, vec2((icol-1)*l2+1), 1)
+         end do
       end if
 
 end subroutine
@@ -6492,9 +6698,10 @@ subroutine dd_get_my_coarsem(suba,lsuba,matrixtype,indexsub,lindexsub,i_sparse, 
 end subroutine
       
 !*****************************************************************
-subroutine dd_construct_interior_residual(sub,sol,lsol,reso,lreso)
+subroutine dd_construct_interior_residual(sub,sol,lsol,reso,lreso, nrhs)
 !*****************************************************************
 ! Subroutine for construction of interior residual
+! SOL/RESO may carry NRHS stacked blocks (lengths LSOL/NRHS, LRESO/NRHS).
       use module_utils
       use module_sm
       implicit none
@@ -6509,6 +6716,7 @@ subroutine dd_construct_interior_residual(sub,sol,lsol,reso,lreso)
       ! output vector
       integer,intent(in)   :: lreso
       real(kr),intent(out) ::  reso(lreso)
+      integer,intent(in),optional :: nrhs
 
       ! local vars
       character(*),parameter:: routine_name = 'DD_CONSTRUCT_INTERIOR_RESIDUAL'
@@ -6521,26 +6729,29 @@ subroutine dd_construct_interior_residual(sub,sol,lsol,reso,lreso)
 
       integer :: ndofi, ndofo, ndof, nnza12, la12, nnza11, la11, &
                  matrixtype_aux, matrixtype
-      integer :: i
+      integer :: i, nrhs_use
       logical :: remove_original
+
+      nrhs_use = 1
+      if (present(nrhs)) nrhs_use = nrhs
 
       ! check the prerequisities
       if (.not. (sub%is_blocked)) then
          remove_original = .false.
          call dd_matrix_tri2blocktri(sub,remove_original)
       end if
-      
+
       ndof  = sub%ndof
       ndofo = sub%ndofo
 
       ! check dimensions
-      if (lsol.ne.ndof) then
+      if (lsol.ne.ndof*nrhs_use) then
          call error(routine_name,'Vector SOL does not have correct dimension.',sub%isub)
       end if
-      if (lreso.ne.ndofo) then
+      if (lreso.ne.ndofo*nrhs_use) then
          call error(routine_name,'Vector RESO does not have correct dimension.',sub%isub)
       end if
- 
+
       ! prepare rhs vector for backsubstitution to problem A_11*aux1 = -A_12*x
       if (ndofo.eq.0) then
          return
@@ -6549,40 +6760,40 @@ subroutine dd_construct_interior_residual(sub,sol,lsol,reso,lreso)
       ndofi = sub%ndofi
 
       ! prepare interface part of solution
-      lsoli = ndofi
+      lsoli = ndofi*nrhs_use
       allocate(soli(lsoli))
-      call dd_map_sub_to_subi(sub, sol,lsol, soli,lsoli)
+      call dd_map_sub_to_subi(sub, sol,lsol, soli,lsoli, nrhs_use)
 
       ! prepare interiOr part of solution
-      lsolo = ndofo
+      lsolo = ndofo*nrhs_use
       allocate(solo(lsolo))
-      call dd_map_sub_to_subo(sub, sol,lsol, solo,lsolo)
-   
+      call dd_map_sub_to_subo(sub, sol,lsol, solo,lsolo, nrhs_use)
+
       ! get reso = A_11*solo
       matrixtype = sub%matrixtype
       nnza11     = sub%nnza11
       la11       = sub%la11
       call sm_vec_mult(matrixtype, nnza11, &
                        sub%i_a11_sparse, sub%j_a11_sparse, sub%a11_sparse, la11, &
-                       solo,lsolo, reso,lreso)
+                       solo,lsolo, reso,lreso, nrhs_use)
 
-      laux = ndofo
+      laux = ndofo*nrhs_use
       allocate(aux(laux))
-      ! prepare rhs vector 
+      ! prepare rhs vector
       ! with offdiagonal blocks, use as nonsymmetric
-      ! aux1 = A_12 * soli  
+      ! aux1 = A_12 * soli
       matrixtype_aux = 0
       nnza12     = sub%nnza12
       la12       = sub%la12
       call sm_vec_mult(matrixtype_aux, nnza12, &
                        sub%i_a12_sparse, sub%j_a12_sparse, sub%a12_sparse, la12, &
-                       soli,lsoli, aux,laux)
+                       soli,lsoli, aux,laux, nrhs_use)
 
       ! add results together to get reso = reso + aux, i.e. reso = A_11 * solo + A_12 * soli
       do i = 1,lreso
          reso(i) = reso(i) + aux(i)
       end do
- 
+
       deallocate(aux)
       deallocate(solo)
       deallocate(soli)
@@ -6637,30 +6848,31 @@ subroutine dd_multiply_by_schur(sub,x,lx,y,ly,ncol)
       if (sub%is_explicit_schur_prepared) then
          ! copy x to y
          y = x
-         if      (sub%istorage == 2) then
-            if (sub%use_gpus) then
-               call densela_symv_matrix_on_gpu(sub%densela_lib, 'U', sub%lschur1, 1._kr, sub%dschur, sub%lschur1, x, 1, 0._kr, y, 1)
+         ! apply the dense Schur complement to each of the NCOL columns
+         ! (TODO: a true BLAS3 GEMM/batched call would avoid this loop; no
+         ! densela_gemm wrapper exists yet, so loop over columns for now -
+         ! this path is not the batched hot path the multi-RHS feature targets)
+         do j = 1,ncol
+            if      (sub%istorage == 2) then
+               if (sub%use_gpus) then
+                  call densela_symv_matrix_on_gpu(sub%densela_lib, 'U', sub%lschur1, 1._kr, sub%dschur, sub%lschur1, &
+                                                  x((j-1)*sub%lschur1+1), 1, 0._kr, y((j-1)*sub%lschur1+1), 1)
+               else
+                  call densela_symv(sub%densela_lib, 'U', sub%lschur1, 1._kr, sub%schur, sub%lschur1, &
+                                    x((j-1)*sub%lschur1+1), 1, 0._kr, y((j-1)*sub%lschur1+1), 1)
+               end if
+            else if (sub%istorage == 1) then
+               if (sub%use_gpus) then
+                  call densela_gemv_matrix_on_gpu(sub%densela_lib, 'N', sub%lschur1, sub%lschur2, 1.0_kr, sub%dschur, sub%lschur1, &
+                                                  x((j-1)*sub%lschur1+1), 1, 0._kr, y((j-1)*sub%lschur1+1), 1)
+               else
+                  call densela_gemv(sub%densela_lib, 'N', sub%lschur1, sub%lschur2, 1.0_kr, sub%schur, sub%lschur1, &
+                                    x((j-1)*sub%lschur1+1), 1, 0._kr, y((j-1)*sub%lschur1+1), 1)
+               end if
             else
-               call densela_symv(sub%densela_lib, 'U', sub%lschur1, 1._kr, sub%schur, sub%lschur1, x, 1, 0._kr, y, 1)
+               call error( routine_name, 'Illegal storage type.', sub%isub)
             end if
-            !call densela_symv_matrix_on_gpu(DENSELA_MAGMA, 'U', sub%lschur1, 1._kr, sub%dschur, sub%lschur1, x, 1, 0._kr, y, 1)
-            !call densela_symv_matrix_on_gpu(DENSELA_TNL, 'U', sub%lschur1, 1._kr, sub%dschur, sub%lschur1, x, 1, 0._kr, y, 1)
-            !call densela_symv(DENSELA_LAPACK, 'U', sub%lschur1, 1._kr, sub%schur, sub%lschur1, x, 1, 0._kr, y, 1)
-         else if (sub%istorage == 1) then
-            if (sub%use_gpus) then
-               call densela_gemv_matrix_on_gpu(sub%densela_lib, 'N', sub%lschur1, sub%lschur2, 1.0_kr, sub%dschur, sub%lschur1, &
-                                               x, 1, 0._kr, y, 1)
-            else
-               call densela_gemv(sub%densela_lib, 'N', sub%lschur1, sub%lschur2, 1.0_kr, sub%schur, sub%lschur1, &
-                                 x, 1, 0._kr, y, 1)
-            end if
-            !call densela_gemv_matrix_on_gpu(DENSELA_MAGMA, 'N', sub%lschur1, sub%lschur2, 1.0_kr, sub%dschur, sub%lschur1, &
-            !                                x, 1, 0._kr, y, 1)
-            !call densela_gemv(DENSELA_LAPACK, 'N', sub%lschur1, sub%lschur2, 1.0_kr, sub%schur, sub%lschur1, &
-            !                  x, 1, 0._kr, y, 1)
-         else
-            call error( routine_name, 'Illegal storage type.', sub%isub)
-         end if
+         end do
       else
          ! prepare rhs vector for backsubstitution to problem A_11*aux1 = -A_12*x
          ndofi = sub%ndofi
@@ -6675,14 +6887,12 @@ subroutine dd_multiply_by_schur(sub,x,lx,y,ly,ncol)
             nnza12     = sub%nnza12
             la12       = sub%la12
 
-            do j = 1,ncol
-               if (ndofi > 0) then
-                  call sm_vec_mult(matrixtype_aux, nnza12, &
-                                   sub%i_a12_sparse, sub%j_a12_sparse, sub%a12_sparse, la12, &
-                                   x((j-1)*ndofi + 1),ndofi, aux1((j-1)*ndofo + 1),ndofo)
-               end if
-            end do
-   
+            if (ndofi > 0) then
+               call sm_vec_mult(matrixtype_aux, nnza12, &
+                                sub%i_a12_sparse, sub%j_a12_sparse, sub%a12_sparse, la12, &
+                                x,lx, aux1,laux1, ncol)
+            end if
+
             ! resolve interior problem by MUMPS
             call mumps_resolve(sub%mumps_interior_block,aux1,laux1,ncol)
    
@@ -6699,41 +6909,37 @@ subroutine dd_multiply_by_schur(sub,x,lx,y,ly,ncol)
             aux2 = 0._kr
    
             ! get aux2 = A_21*aux1, i.e. aux2 = A_21 * (A_11)^-1 * A_12 * x
-            do j = 1,ncol
-               if (is_symmetric_storage) then
-                  matrixtype_aux = 0
-                  nnza12     = sub%nnza12
-                  la12       = sub%la12
-                  ! use the matrix with transposed indices in the call sm_vec_mult
-                  if (laux2 > 0) then
-                     call sm_vec_mult(matrixtype_aux, nnza12, &
-                                      sub%j_a12_sparse, sub%i_a12_sparse, sub%a12_sparse, la12, &
-                                      aux1((j-1)*ndofo + 1),ndofo, aux2((j-1)*ndofi + 1),ndofi)
-                  end if
-               else
-                  matrixtype_aux = 0
-                  nnza21     = sub%nnza21
-                  la21       = sub%la21
-                  if (laux2 > 0) then
-                     call sm_vec_mult(matrixtype_aux, nnza21, &
-                                      sub%i_a21_sparse, sub%j_a21_sparse, sub%a21_sparse, la21, &
-                                      aux1((j-1)*ndofo + 1),ndofo, aux2((j-1)*ndofi + 1),ndofi)
-                  end if
+            if (is_symmetric_storage) then
+               matrixtype_aux = 0
+               nnza12     = sub%nnza12
+               la12       = sub%la12
+               ! use the matrix with transposed indices in the call sm_vec_mult
+               if (laux2 > 0) then
+                  call sm_vec_mult(matrixtype_aux, nnza12, &
+                                   sub%j_a12_sparse, sub%i_a12_sparse, sub%a12_sparse, la12, &
+                                   aux1,laux1, aux2,laux2, ncol)
                end if
-            end do
+            else
+               matrixtype_aux = 0
+               nnza21     = sub%nnza21
+               la21       = sub%la21
+               if (laux2 > 0) then
+                  call sm_vec_mult(matrixtype_aux, nnza21, &
+                                   sub%i_a21_sparse, sub%j_a21_sparse, sub%a21_sparse, la21, &
+                                   aux1,laux1, aux2,laux2, ncol)
+               end if
+            end if
          end if
 
          ! get y = A_22*x
          matrixtype = sub%matrixtype
          nnza22     = sub%nnza22
          la22       = sub%la22
-         do j = 1,ncol
-            if (ndofi > 0) then
-               call sm_vec_mult(matrixtype, nnza22, &
-                                sub%i_a22_sparse, sub%j_a22_sparse, sub%a22_sparse, la22, &
-                                x((j-1)*ndofi + 1),ndofi, y((j-1)*ndofi + 1),ndofi)
-            end if
-         end do
+         if (ndofi > 0) then
+            call sm_vec_mult(matrixtype, nnza22, &
+                             sub%i_a22_sparse, sub%j_a22_sparse, sub%a22_sparse, la22, &
+                             x,lx, y,ly, ncol)
+         end if
 
          ! add results together to get y = y - aux2, i.e. y = A_22 * x - A_21 * (A_11)^-1 * A_12 * x, or y = (A_22 - A_21 * (A_11)^-1 * A_12) * x
          if (ndofo.gt.0) then
@@ -6859,6 +7065,8 @@ end subroutine
 subroutine dd_resolve_interior(sub,x,lx,y,ly)
 !********************************************
 ! Subroutine for resolution of interior variables with interface fixed (aka solving Dirichlet problem)
+! X/Y carry SUB%NRHS stacked blocks (lengths LX/NRHS, LY/NRHS); SUB%RHS/SUB%BC
+! already carry the same number of blocks (see the NRHS field of subdomain_type).
       use module_mumps
       use module_sm
       use module_utils
@@ -6879,7 +7087,7 @@ subroutine dd_resolve_interior(sub,x,lx,y,ly)
       integer ::   matrixtype_aux
       integer ::  nnza12, la12
 
-      integer :: ndofo, ndof
+      integer :: ndofo, ndof, ndofi
       integer ::              laux1
       real(kr), allocatable :: aux1(:)
       integer ::              laux2
@@ -6887,28 +7095,30 @@ subroutine dd_resolve_interior(sub,x,lx,y,ly)
       integer ::              laux3
       real(kr), allocatable :: aux3(:)
 
-      integer :: io, ind, i
-      integer :: nrhs
+      integer :: io, ind, i, icol, offo, offd
+      integer :: nrhs_use
+
+      nrhs_use = sub%nrhs
+      ndof  = sub%ndof
+      ndofi = sub%ndofi
 
       ! check the prerequisities
       if (.not. sub%is_explicit_schur_prepared .and. .not. sub%is_blocked) then
          write(*,*) 'DD_RESOLVE_INTERIOR: Matrix is not in blocked format. Call routine to do this.'
          call error_exit
       end if
-      if (.not. (sub%ndofi .eq. lx)) then
+      if (.not. (ndofi*nrhs_use .eq. lx)) then
          write(*,*) 'DD_RESOLVE_INTERIOR: Inconsistent data size on input.'
          call error_exit
       end if
-      if (.not. (sub%ndof .eq. ly)) then
+      if (.not. (ndof*nrhs_use .eq. ly)) then
          write(*,*) 'DD_RESOLVE_INTERIOR: Inconsistent data size on output.'
          call error_exit
       end if
 
       if (sub%is_explicit_schur_prepared) then
          ! get the expanded solution from MUMPS
-
-         nrhs = 1
-         call mumps_get_expanded_solution(sub%mumps_subdomain_matrix, nrhs, x,lx, y,ly)
+         call mumps_get_expanded_solution(sub%mumps_subdomain_matrix, nrhs_use, x,lx, y,ly)
       else
          if (.not. (sub%is_blocked)) then
             write(*,*) 'DD_RESOLVE_INTERIOR: Matrix is not in blocked format. Call routine to do this.'
@@ -6921,14 +7131,13 @@ subroutine dd_resolve_interior(sub,x,lx,y,ly)
          ndofo = sub%ndofo
          ! continue only for nontrivial interior block
          if (ndofo.gt.0) then
-            laux1 = ndofo
+            laux1 = ndofo*nrhs_use
             allocate(aux1(laux1))
- 
-            ndof = sub%ndof
-            laux2 = ndof
+
+            laux2 = ndof*nrhs_use
             allocate(aux2(laux2))
             ! copy right hand side into aux2
-            do i = 1,ndof
+            do i = 1,laux2
                aux2(i) = sub%rhs(i)
             end do
             ! fix BC in aux2
@@ -6936,11 +7145,11 @@ subroutine dd_resolve_interior(sub,x,lx,y,ly)
                call sm_prepare_rhs(sub%ifix,sub%lifix,sub%bc,sub%lbc,aux2,laux2)
             end if
 
-            laux3 = ndofo
+            laux3 = ndofo*nrhs_use
             allocate(aux3(laux3))
 
             ! map aux2 (length of whole subdomain solution) to subdomain interior aux1
-            call dd_map_sub_to_subo(sub, aux2,laux2, aux3,laux3)
+            call dd_map_sub_to_subo(sub, aux2,laux2, aux3,laux3, nrhs_use)
 
             deallocate(aux2)
 
@@ -6951,38 +7160,43 @@ subroutine dd_resolve_interior(sub,x,lx,y,ly)
             la12       = sub%la12
             call sm_vec_mult(matrixtype_aux, nnza12, &
                              sub%i_a12_sparse, sub%j_a12_sparse, sub%a12_sparse, la12, &
-                             x,lx, aux1,laux1)
+                             x,lx, aux1,laux1, nrhs_use)
 
             ! prepare rhs into aux1
             ! aux = f - aux
-            do io = 1,ndofo
+            do io = 1,laux1
                aux1(io) = aux3(io) - aux1(io)
             end do
 
             deallocate(aux3)
 
             ! resolve interior problem by MUMPS
-            call dd_solve_interior_problem(sub,aux1,laux1)
+            call dd_solve_interior_problem(sub,aux1,laux1, nrhs_use)
 
-            ! embed vector of interior solution into subdomain solution y
-            do io = 1,ndofo
-               ind = sub%iovsvn(io)
-               y(ind) = y(ind) + aux1(io)
+            ! embed vector of interior solution into subdomain solution y, for each right-hand side
+            do icol = 1,nrhs_use
+               offo = (icol-1)*ndofo
+               offd = (icol-1)*ndof
+               do io = 1,ndofo
+                  ind = sub%iovsvn(io)
+                  y(offd+ind) = y(offd+ind) + aux1(offo+io)
+               end do
             end do
 
             deallocate(aux1)
          end if
 
          ! embed interface solution x into y
-         call dd_map_subi_to_sub(sub, x,lx, y,ly)
+         call dd_map_subi_to_sub(sub, x,lx, y,ly, nrhs_use)
       end if
-      
+
 end subroutine
 
 !*************************************************
-subroutine dd_solve_interior_problem(sub,vec,lvec)
+subroutine dd_solve_interior_problem(sub,vec,lvec, nrhs)
 !*************************************************
 ! Subroutine for resolution of interior variables with prepared right-hand side
+! VEC may carry NRHS stacked blocks of length LVEC/NRHS.
       use module_mumps
       use module_utils
       implicit none
@@ -6993,6 +7207,7 @@ subroutine dd_solve_interior_problem(sub,vec,lvec)
       ! input vector
       integer,intent(in)     :: lvec
       real(kr),intent(inout) ::  vec(lvec)
+      integer,intent(in),optional :: nrhs
 
       ! local vars
       character(*),parameter:: routine_name = 'DD_SOLVE_INTERIOR_PROBLEM'
@@ -7000,11 +7215,14 @@ subroutine dd_solve_interior_problem(sub,vec,lvec)
       integer :: ndof
       real(kr),allocatable ::  vecs(:)
       integer :: lvecs
-      integer :: nrhs
+      integer :: nrhs_use
+
+      nrhs_use = 1
+      if (present(nrhs)) nrhs_use = nrhs
 
       ! check dimensions
       ndofo = sub%ndofo
-      if (lvec .ne. ndofo) then
+      if (lvec .ne. ndofo*nrhs_use) then
          call error(routine_name,'Data size mismatch for subdomain:',sub%isub)
       end if
 
@@ -7015,17 +7233,16 @@ subroutine dd_solve_interior_problem(sub,vec,lvec)
 
       if (sub%is_explicit_schur_prepared) then
          ndof = sub%ndof
-         lvecs = ndof
+         lvecs = ndof*nrhs_use
          allocate(vecs(lvecs))
          vecs = 0._kr
          !expand solution
-         call dd_map_subo_to_sub(sub, vec,lvec, vecs,lvecs)
+         call dd_map_subo_to_sub(sub, vec,lvec, vecs,lvecs, nrhs_use)
 
-         nrhs = 1
-         call mumps_get_interior_solution(sub%mumps_subdomain_matrix, nrhs, vecs,lvecs)
+         call mumps_get_interior_solution(sub%mumps_subdomain_matrix, nrhs_use, vecs,lvecs)
 
          vec = 0._kr
-         call dd_map_sub_to_subo(sub, vecs,lvecs, vec,lvec)
+         call dd_map_sub_to_subo(sub, vecs,lvecs, vec,lvec, nrhs_use)
          deallocate(vecs)
       else
          ! check the prerequisities
@@ -7034,7 +7251,7 @@ subroutine dd_solve_interior_problem(sub,vec,lvec)
          end if
 
          ! resolve interior problem by MUMPS
-         call mumps_resolve(sub%mumps_interior_block,vec,lvec)
+         call mumps_resolve(sub%mumps_interior_block,vec,lvec,nrhs_use)
       end if
 
 end subroutine
@@ -7077,6 +7294,7 @@ subroutine dd_prepare_reduced_rhs_all(suba,lsuba,sub2proc,lsub2proc,indexsub,lin
 
       integer :: ndofi, ndofo, ndof
       integer :: i, isub_loc, isub
+      integer :: nrhs_use
 
       ! loop over subdomains
       do isub_loc = 1,lindexsub
@@ -7094,47 +7312,48 @@ subroutine dd_prepare_reduced_rhs_all(suba,lsuba,sub2proc,lsub2proc,indexsub,lin
          if (.not. (suba(isub_loc)%is_weights_ready) .and. .not. just_direct_solve) then
             call error(routine_name,'Weights not ready.')
          end if
- 
+
          ndof = suba(isub_loc)%ndof
          ndofo = suba(isub_loc)%ndofo
          ndofi = suba(isub_loc)%ndofi
+         nrhs_use = suba(isub_loc)%nrhs
 
          ! prepare subdomain rhs array
-         lrhs = ndof
+         lrhs = ndof*nrhs_use
          allocate(rhs(lrhs))
 
          ! prepare interior solution array
-         lsolo = ndofo
+         lsolo = ndofo*nrhs_use
          allocate(solo(lsolo))
 
          ! prepare reduced rhs array
-         lg = ndofi
+         lg = ndofi*nrhs_use
          allocate(g(lg))
 
          ! copy right hand side into aux2
-         do i = 1,ndof
+         do i = 1,lrhs
             rhs(i) = suba(isub_loc)%rhs(i)
          end do
 
          ! only if restriction of RHS is loaded, i.e. not assembled subdomain RHS,
          if ( suba(isub_loc)%is_rhs_complete .and. .not. just_direct_solve) then
             ! apply weights on interface
-            call dd_weights_apply(suba(isub_loc), rhs,lrhs)
+            call dd_weights_apply(suba(isub_loc), rhs,lrhs, nrhs_use)
          end if
 
          ! fix BC in aux2
          if (suba(isub_loc)%is_bc_present) then
             ! prepare subdomain BC array
-            lbc = ndof
+            lbc = ndof*nrhs_use
             allocate(bc(lbc))
             ! copy BC
-            do i = 1,ndof
+            do i = 1,lbc
                bc(i) = suba(isub_loc)%bc(i)
             end do
 
             ! apply weights on interface
             if (.not. just_direct_solve) then
-               call dd_weights_apply(suba(isub_loc), bc,lbc)
+               call dd_weights_apply(suba(isub_loc), bc,lbc, nrhs_use)
             end if
             call sm_prepare_rhs(suba(isub_loc)%ifix,suba(isub_loc)%lifix,&
                                 bc,lbc,rhs,lrhs)
@@ -7144,14 +7363,14 @@ subroutine dd_prepare_reduced_rhs_all(suba,lsuba,sub2proc,lsub2proc,indexsub,lin
          ! prepare interior portion of solution
          if (.not. just_direct_solve) then
             ! construct reduced rhs
-            call dd_prepare_reduced_rhs(suba(isub_loc),rhs,lrhs,solo,lsolo,g,lg)
+            call dd_prepare_reduced_rhs(suba(isub_loc),rhs,lrhs,solo,lsolo,g,lg, nrhs_use)
 
             ! store interior solution in the structure
-            call dd_upload_interior_solution(suba(isub_loc),solo,lsolo)
+            call dd_upload_interior_solution(suba(isub_loc),solo,lsolo, nrhs_use)
 
             ! load reduced RHS for communication structure
-            call dd_comm_upload(suba(isub_loc), g,lg) 
- 
+            call dd_comm_upload(suba(isub_loc), g,lg, nrhs_use)
+
             ! save my own g into sub
             ! is it already allocated?
             if (.not.allocated(suba(isub_loc)%g)) then
@@ -7161,7 +7380,9 @@ subroutine dd_prepare_reduced_rhs_all(suba,lsuba,sub2proc,lsub2proc,indexsub,lin
             else
                ! if yes, check that it is allocated to correct dimension
                if (lg.ne.suba(isub_loc)%lg) then
-                  call error(routine_name,'Dimension of subdomain G mismatch for subdomain:',isub)
+                  deallocate(suba(isub_loc)%g)
+                  suba(isub_loc)%lg = lg
+                  allocate(suba(isub_loc)%g(lg))
                end if
             end if
             do i = 1,lg
@@ -7184,25 +7405,27 @@ subroutine dd_prepare_reduced_rhs_all(suba,lsuba,sub2proc,lsub2proc,indexsub,lin
          isub = indexsub(isub_loc)
 
          ndofi = suba(isub_loc)%ndofi
+         nrhs_use = suba(isub_loc)%nrhs
 
          ! download contribution to g from my neighbours
          if (.not. just_direct_solve) then
-            call dd_comm_download(suba(isub_loc), suba(isub_loc)%g,suba(isub_loc)%lg) 
+            call dd_comm_download(suba(isub_loc), suba(isub_loc)%g,suba(isub_loc)%lg, nrhs_use)
          end if
 
          suba(isub_loc)%is_reduced_rhs_loaded = .true.
- 
+
       end do
 end subroutine
 
 !****************************************************************
-subroutine dd_prepare_reduced_rhs(sub,rhs,lrhs, solo,lsolo, g,lg)
+subroutine dd_prepare_reduced_rhs(sub,rhs,lrhs, solo,lsolo, g,lg, nrhs)
 !****************************************************************
 ! Subroutine for construction of interior solution SOLO and reduced rhs gi
 ! |A_11 A_12| u_1 = rhs_1
 ! |A_21 A_22| u_2   rhs_2
 ! solo = (A_11)^-1 * rhs_1
 ! g   = rhs_2 - A_21 * solo
+! RHS/SOLO/G may carry NRHS stacked blocks (lengths LRHS/NRHS, LSOLO/NRHS, LG/NRHS).
       use module_mumps
       use module_sm
       use module_utils
@@ -7219,29 +7442,32 @@ subroutine dd_prepare_reduced_rhs(sub,rhs,lrhs, solo,lsolo, g,lg)
 ! subdomain reduced RHS
       integer,intent(in) ::   lg
       real(kr),intent(out) ::  g(lg)
+      integer,intent(in),optional :: nrhs
 
       ! local vars
       character(*),parameter:: routine_name = 'DD_PREPARE_REDUCED_RHS'
       integer :: ndofi, ndofo, ndof, nnza12, la12, nnza21, la21, &
                  matrixtype_aux
-      integer :: i
+      integer :: i, icol, offg, offd
       logical :: is_symmetric_storage
-      integer :: nrhs
+      integer :: nrhs_use
       real(kr),allocatable ::  rhs_aux(:)
 
+      nrhs_use = 1
+      if (present(nrhs)) nrhs_use = nrhs
 
       ndof  = sub%ndof
       ndofo = sub%ndofo
       ndofi = sub%ndofi
 
-      ! check dimensions 
-      if (lrhs.ne.ndof) then
+      ! check dimensions
+      if (lrhs.ne.ndof*nrhs_use) then
          call error(routine_name,'Dimension of RHS array mismatch.')
       end if
-      if (lsolo.ne.ndofo) then
+      if (lsolo.ne.ndofo*nrhs_use) then
          call error(routine_name,'Dimension of SOLO array mismatch.')
       end if
-      if (lg.ne.ndofi) then
+      if (lg.ne.ndofi*nrhs_use) then
          call error(routine_name,'Dimension of G array mismatch.')
       end if
 
@@ -7251,13 +7477,11 @@ subroutine dd_prepare_reduced_rhs(sub,rhs,lrhs, solo,lsolo, g,lg)
          allocate(rhs_aux(lrhs))
          rhs_aux = rhs
          solo = 0._kr
-         nrhs = 1
-         call mumps_get_interior_solution(sub%mumps_subdomain_matrix, nrhs, rhs_aux,lrhs)
-         call dd_map_sub_to_subo(sub, rhs_aux,lrhs, solo,lsolo)
+         call mumps_get_interior_solution(sub%mumps_subdomain_matrix, nrhs_use, rhs_aux,lrhs)
+         call dd_map_sub_to_subo(sub, rhs_aux,lrhs, solo,lsolo, nrhs_use)
 
-         nrhs = 1
          rhs_aux = rhs
-         call mumps_get_reduced_rhs(sub%mumps_subdomain_matrix, nrhs, rhs_aux,lrhs, g,lg)
+         call mumps_get_reduced_rhs(sub%mumps_subdomain_matrix, nrhs_use, rhs_aux,lrhs, g,lg)
 
          deallocate(rhs_aux)
       else
@@ -7275,14 +7499,14 @@ subroutine dd_prepare_reduced_rhs(sub,rhs,lrhs, solo,lsolo, g,lg)
 
             ! prepare f_1
             ! map RHS (length of whole subdomain solution) to subdomain interior SOLO
-            call dd_map_sub_to_subo(sub, rhs,lrhs, solo,lsolo)
+            call dd_map_sub_to_subo(sub, rhs,lrhs, solo,lsolo, nrhs_use)
             ! SOLO now contains interior RHS
 
             ! solve problem A_11*solo = f_1
             ! by MUMPS
-            call mumps_resolve(sub%mumps_interior_block,solo,lsolo)
+            call mumps_resolve(sub%mumps_interior_block,solo,lsolo,nrhs_use)
             ! SOLO now contains interior solution
-            
+
             if (sub%istorage .eq. 4) then
                is_symmetric_storage = .true.
             else
@@ -7297,21 +7521,25 @@ subroutine dd_prepare_reduced_rhs(sub,rhs,lrhs, solo,lsolo, g,lg)
                ! use the matrix with transposed indices in the call sm_vec_mult
                call sm_vec_mult(matrixtype_aux, nnza12, &
                                 sub%j_a12_sparse, sub%i_a12_sparse, sub%a12_sparse, la12,&
-                                solo,lsolo, g,lg)
+                                solo,lsolo, g,lg, nrhs_use)
             else
                matrixtype_aux = 0
                nnza21     = sub%nnza21
                la21       = sub%la21
                call sm_vec_mult(matrixtype_aux, nnza21, &
                                 sub%i_a21_sparse, sub%j_a21_sparse, sub%a21_sparse, la21, &
-                                solo,lsolo, g,lg)
+                                solo,lsolo, g,lg, nrhs_use)
             end if
          end if
 
          ! add rhs_2
-         ! copy proper part of RHS
-         do i = 1,ndofi
-            g(i) = rhs(sub%iivsvn(i)) - g(i) 
+         ! copy proper part of RHS, for each right-hand side
+         do icol = 1,nrhs_use
+            offg = (icol-1)*ndofi
+            offd = (icol-1)*ndof
+            do i = 1,ndofi
+               g(offg+i) = rhs(offd+sub%iivsvn(i)) - g(offg+i)
+            end do
          end do
       end if
 
@@ -11293,9 +11521,13 @@ end subroutine
 
 
 !***************************************
-subroutine dd_comm_upload(sub, vec,lvec)
+subroutine dd_comm_upload(sub, vec,lvec, nrhs)
 !***************************************
 ! Subroutine that loads data from subdomain vector VEC for communication
+! VEC may carry NRHS stacked blocks (length LVEC/NRHS each); the NRHS copies
+! of each shared value are packed consecutively (interleaved) into
+! COMMVEC_OUT, so that every offset/length derived from KSHVADJ elsewhere
+! (DD_COMM_SWAPDATA) just needs to be scaled by NRHS to stay correct.
       use module_utils
       implicit none
 ! Subdomain structure
@@ -11303,13 +11535,17 @@ subroutine dd_comm_upload(sub, vec,lvec)
 
       integer,intent(in) :: lvec
       real(kr),intent(in) :: vec(lvec)
+      integer,intent(in),optional :: nrhs
 
       ! local vars
       integer ::            lkdofi
       integer,allocatable :: kdofi(:)
 
-      integer :: ndofi, nnodi, lcommvec
+      integer :: ndofi, nnodi, lcommvec, nrhs_use, icol
       integer :: i, ia, inadj, indcommvec, indn, indshni, kishnadj, nadj, ndofn, nnadj
+
+      nrhs_use = 1
+      if (present(nrhs)) nrhs_use = nrhs
 
       ! check neighbouring
       if (.not. sub%is_neighbouring_ready) then
@@ -11320,17 +11556,27 @@ subroutine dd_comm_upload(sub, vec,lvec)
       ndofi = sub%ndofi
       nnodi = sub%nnodi
       ! check size
-      if (lvec .ne. ndofi) then
+      if (lvec .ne. ndofi*nrhs_use) then
          write(*,*) 'DD_COMM_UPLOAD: Data size mismatch: lvec ',lvec, 'ndofi',ndofi
          call error_exit
       end if
 
       lcommvec = sub%lcommvec
+      if (allocated(sub%commvec_out)) then
+         if (size(sub%commvec_out) .ne. lcommvec*nrhs_use) then
+            deallocate(sub%commvec_out)
+         end if
+      end if
       if (.not.allocated(sub%commvec_out)) then
-         allocate(sub%commvec_out(lcommvec))
+         allocate(sub%commvec_out(lcommvec*nrhs_use))
+      end if
+      if (allocated(sub%commvec_in)) then
+         if (size(sub%commvec_in) .ne. lcommvec*nrhs_use) then
+            deallocate(sub%commvec_in)
+         end if
       end if
       if (.not.allocated(sub%commvec_in)) then
-         allocate(sub%commvec_in(lcommvec))
+         allocate(sub%commvec_in(lcommvec*nrhs_use))
       end if
 
       ! prepare array kdofi
@@ -11341,7 +11587,7 @@ subroutine dd_comm_upload(sub, vec,lvec)
          do i = 1,nnodi
             indn = sub%iin(i)
             ndofn = sub%nndf(indn)
-            
+
             kdofi(i + 1) = kdofi(i) + ndofn
          end do
       end if
@@ -11359,14 +11605,16 @@ subroutine dd_comm_upload(sub, vec,lvec)
             ndofn = kdofi(indshni + 1) - kdofi(indshni)
 
             do i = 1,ndofn
-               indcommvec = indcommvec + 1
-               sub%commvec_out(indcommvec) = vec(kdofi(indshni)-1 + i)
+               do icol = 1,nrhs_use
+                  indcommvec = indcommvec + 1
+                  sub%commvec_out(indcommvec) = vec((icol-1)*ndofi + kdofi(indshni)-1 + i)
+               end do
             end do
          end do
 
          kishnadj = kishnadj + nnadj
       end do
-         
+
       deallocate(kdofi)
 
 end subroutine
@@ -11400,6 +11648,7 @@ subroutine dd_comm_swapdata(suba,lsuba, indexsub,lindexsub, sub2proc,lsub2proc,c
       integer :: kneib_isubadj
       integer :: nadj, nsharedv
       integer :: nsubd
+      integer :: nrhs_use, nrhs_use_adj
 
       ! MPI related arrays and variables
       integer :: myid, nproc, ierr, tag, ireq, nreq
@@ -11447,11 +11696,16 @@ subroutine dd_comm_swapdata(suba,lsuba, indexsub,lindexsub, sub2proc,lsub2proc,c
       allocate(statarray(lstatarray1,lstatarray2))
 
 !     Interchange interface nodes in global numbering
+!     COMMVEC_OUT/COMMVEC_IN may hold NRHS interleaved copies of each shared
+!     value (see DD_COMM_UPLOAD) - NRHS_USE/NRHS_USE_ADJ below are read back
+!     from the allocated buffer sizes, so every offset/length derived from
+!     KSHVADJ (a single-RHS index) is scaled by the actual packing factor.
       ireq = 0
       do isub_loc = 1,lindexsub
          isub = indexsub(isub_loc)
 
          nadj = suba(isub_loc)%nadj
+         nrhs_use = size(suba(isub_loc)%commvec_in) / suba(isub_loc)%lcommvec
 
          do ia = 1,nadj
          ! get index of neighbour
@@ -11465,36 +11719,43 @@ subroutine dd_comm_swapdata(suba,lsuba, indexsub,lindexsub, sub2proc,lsub2proc,c
 
                if (procadj .ne. myid) then
                   ! interchange via MPI
-   
+
                   ! raise a request to receive data
                   call pp_get_unique_tag(isubadj,isub,comm_all,sub2proc,lsub2proc,tag)
                   ireq = ireq + 1
-                  call MPI_IRECV(suba(isub_loc)%commvec_in(suba(isub_loc)%kshvadj(ia)),nsharedv,MPI_DOUBLE_PRECISION,&
+                  call MPI_IRECV(suba(isub_loc)%commvec_in((suba(isub_loc)%kshvadj(ia)-1)*nrhs_use+1),&
+                                 nsharedv*nrhs_use,MPI_DOUBLE_PRECISION,&
                                  procadj,tag,comm_all,request(ireq),ierr)
-               else 
+               else
                   ! I have subdomain data, simply copy necessary arrays
                   call get_index(isubadj,indexsub,lindexsub,isubadj_loc)
                   call get_index(isub,suba(isubadj_loc)%iadj,suba(isubadj_loc)%nadj,isubadj_ia)
-                  kneib_isub    = suba(isub_loc)%kshvadj(ia) - 1
+                  nrhs_use_adj = size(suba(isubadj_loc)%commvec_out) / suba(isubadj_loc)%lcommvec
+                  if (nrhs_use_adj .ne. nrhs_use) then
+                     write(*,*) 'DD_COMM_SWAPDATA: Inconsistent NRHS between local neighbours.'
+                     call error_exit
+                  end if
+                  kneib_isub    = (suba(isub_loc)%kshvadj(ia) - 1)*nrhs_use
                   if ((suba(isubadj_loc)%kshvadj(isubadj_ia + 1) - suba(isubadj_loc)%kshvadj(isubadj_ia)) &
                      .ne. nsharedv) then
                      write(*,*) 'DD_COMM_SWAPDATA: Inconsistent lenght of copied array.'
                      call error_exit
                   end if
 
-                  kneib_isubadj = suba(isubadj_loc)%kshvadj(isubadj_ia) - 1
-                  do i = 1,nsharedv
+                  kneib_isubadj = (suba(isubadj_loc)%kshvadj(isubadj_ia) - 1)*nrhs_use
+                  do i = 1,nsharedv*nrhs_use
                      suba(isub_loc)%commvec_in(kneib_isub + i) = suba(isubadj_loc)%commvec_out(kneib_isubadj + i)
                   end do
                end if
             end if
-   
+
          end do
       end do
       do isub_loc = 1,lindexsub
          isub = indexsub(isub_loc)
 
          nadj = suba(isub_loc)%nadj
+         nrhs_use = size(suba(isub_loc)%commvec_out) / suba(isub_loc)%lcommvec
 
 !     Interchange interface nodes in global numbering
          do ia = 1,nadj
@@ -11509,15 +11770,16 @@ subroutine dd_comm_swapdata(suba,lsuba, indexsub,lindexsub, sub2proc,lsub2proc,c
 
                if (procadj .ne. myid) then
                   ! interchange via MPI
-   
+
                   ! send him my data
                   call pp_get_unique_tag(isub,isubadj,comm_all,sub2proc,lsub2proc,tag)
                   ireq = ireq + 1
-                  call MPI_ISEND(suba(isub_loc)%commvec_out(suba(isub_loc)%kshvadj(ia)),nsharedv,MPI_DOUBLE_PRECISION,&
+                  call MPI_ISEND(suba(isub_loc)%commvec_out((suba(isub_loc)%kshvadj(ia)-1)*nrhs_use+1),&
+                                 nsharedv*nrhs_use,MPI_DOUBLE_PRECISION,&
                                  procadj,tag,comm_all,request(ireq),ierr)
                end if
             end if
-   
+
          end do
       end do
       nreq = ireq
@@ -11532,9 +11794,11 @@ subroutine dd_comm_swapdata(suba,lsuba, indexsub,lindexsub, sub2proc,lsub2proc,c
 end subroutine
 
 !*****************************************
-subroutine dd_comm_download(sub, vec,lvec)
+subroutine dd_comm_download(sub, vec,lvec, nrhs)
 !*****************************************
 ! Subroutine that downloads data from communication and add it to subdomain vector VEC
+! VEC may carry NRHS stacked blocks; see DD_COMM_UPLOAD for the interleaved
+! packing convention used in COMMVEC_IN.
       use module_utils
       implicit none
 ! Subdomain structure
@@ -11542,13 +11806,17 @@ subroutine dd_comm_download(sub, vec,lvec)
 
       integer,intent(in) :: lvec
       real(kr),intent(out) :: vec(lvec)
+      integer,intent(in),optional :: nrhs
 
       ! local vars
       integer ::            lkdofi
       integer,allocatable :: kdofi(:)
 
-      integer :: ndofi, nnodi, lcommvec
+      integer :: ndofi, nnodi, lcommvec, nrhs_use, icol
       integer :: i, ia, inadj, indcommvec, indn, indshni, kishnadj, nadj, ndofn, nnadj
+
+      nrhs_use = 1
+      if (present(nrhs)) nrhs_use = nrhs
 
       ! check neighbouring
       if (.not. sub%is_neighbouring_ready) then
@@ -11565,8 +11833,12 @@ subroutine dd_comm_download(sub, vec,lvec)
       nnodi = sub%nnodi
 
       ! check size
-      if (lvec .ne. ndofi) then
+      if (lvec .ne. ndofi*nrhs_use) then
          write(*,*) 'DD_COMM_DOWNLOAD: Data size mismatch: lvec ',lvec, 'ndofi',ndofi
+         call error_exit
+      end if
+      if (size(sub%commvec_in) .ne. lcommvec*nrhs_use) then
+         write(*,*) 'DD_COMM_DOWNLOAD: NRHS mismatch with DD_COMM_UPLOAD for subdomain ',sub%isub
          call error_exit
       end if
 
@@ -11577,7 +11849,7 @@ subroutine dd_comm_download(sub, vec,lvec)
       do i = 1,nnodi
          indn = sub%iin(i)
          ndofn = sub%nndf(indn)
-         
+
          kdofi(i + 1) = kdofi(i) + ndofn
       end do
 
@@ -11595,14 +11867,17 @@ subroutine dd_comm_download(sub, vec,lvec)
             ndofn = kdofi(indshni + 1) - kdofi(indshni)
 
             do i = 1,ndofn
-               indcommvec = indcommvec + 1
-               vec(kdofi(indshni)-1 + i) = vec(kdofi(indshni)-1 + i) + sub%commvec_in(indcommvec)
+               do icol = 1,nrhs_use
+                  indcommvec = indcommvec + 1
+                  vec((icol-1)*ndofi + kdofi(indshni)-1 + i) = vec((icol-1)*ndofi + kdofi(indshni)-1 + i) &
+                                                                + sub%commvec_in(indcommvec)
+               end do
             end do
          end do
 
          kishnadj = kishnadj + nnadj
       end do
-         
+
       deallocate(kdofi)
 
       deallocate(sub%commvec_out)
@@ -11857,19 +12132,24 @@ subroutine dd_count_neighbours_of_interface_dof(sub, nneighbiv,lnneighbiv)
 end subroutine
 
 !********************************************
-subroutine dd_weightsi_apply(sub, veci,lveci)
+subroutine dd_weightsi_apply(sub, veci,lveci, nrhs)
 !********************************************
 ! Subroutine for applying weight matrix on interface
+! VECI may carry NRHS stacked blocks of length LVECI/NRHS.
       use module_utils
       implicit none
 ! Subdomain structure
       type(subdomain_type),intent(in) :: sub
       integer,intent(in) ::     lveci
       real(kr),intent(inout) ::  veci(lveci)
+      integer,intent(in),optional :: nrhs
 
       ! local vars
-      integer :: i
-      integer :: ndofi, lwi
+      integer :: i, icol, off
+      integer :: ndofi, lwi, nrhs_use
+
+      nrhs_use = 1
+      if (present(nrhs)) nrhs_use = nrhs
 
       if (.not.sub%is_weights_ready) then
          write(*,*) 'DD_WEIGHTSI_APPLY: Weights not ready for subdomain',sub%isub
@@ -11877,27 +12157,31 @@ subroutine dd_weightsi_apply(sub, veci,lveci)
       end if
       ndofi = sub%ndofi
       ! check size
-      if (lveci .ne. ndofi) then
+      if (lveci .ne. ndofi*nrhs_use) then
          write(*,*) 'DD_WEIGHTSI_APPLY: Data size mismatch: lveci ',lveci, 'ndofi',ndofi
          call error_exit
       end if
       lwi = sub%lwi
-      if (lveci .ne. lwi) then
-         write(*,*) 'DD_WEIGHTSI_APPLY: Data size mismatch: lveci ',lveci, 'lwi',lwi
+      if (ndofi .ne. lwi) then
+         write(*,*) 'DD_WEIGHTSI_APPLY: Data size mismatch: ndofi ',ndofi, 'lwi',lwi
          call error_exit
       end if
 
-      ! weight the vector
-      do i = 1,ndofi
-         veci(i) = sub%wi(i) * veci(i)
+      ! weight the vector, for each right-hand side
+      do icol = 1,nrhs_use
+         off = (icol-1)*ndofi
+         do i = 1,ndofi
+            veci(off+i) = sub%wi(i) * veci(off+i)
+         end do
       end do
 
 end subroutine
 
 !*****************************************
-subroutine dd_weights_apply(sub, vec,lvec)
+subroutine dd_weights_apply(sub, vec,lvec, nrhs)
 !*****************************************
-! Subroutine for applying weight matrix 
+! Subroutine for applying weight matrix
+! VEC may carry NRHS stacked blocks of length LVEC/NRHS.
 
       use module_utils
       implicit none
@@ -11905,10 +12189,14 @@ subroutine dd_weights_apply(sub, vec,lvec)
       type(subdomain_type),intent(in) :: sub
       integer,intent(in) ::     lvec
       real(kr),intent(inout) ::  vec(lvec)
+      integer,intent(in),optional :: nrhs
 
       ! local vars
-      integer :: i, indvs
-      integer :: ndofi, lwi, ndof
+      integer :: i, indvs, icol, off
+      integer :: ndofi, lwi, ndof, nrhs_use
+
+      nrhs_use = 1
+      if (present(nrhs)) nrhs_use = nrhs
 
       ! initial checking
       if (.not.sub%is_weights_ready) then
@@ -11923,16 +12211,19 @@ subroutine dd_weights_apply(sub, vec,lvec)
       ndofi = sub%ndofi
 
       ! check size
-      if (lvec .ne. ndof) then
+      if (lvec .ne. ndof*nrhs_use) then
          write(*,*) 'DD_WEIGHTS_APPLY: Data size mismatch: lvec ',lvec, 'ndof',ndof
          call error_exit
       end if
       lwi = sub%lwi
 
-      ! weight the vector at interface
-      do i = 1,ndofi
-         indvs = sub%iivsvn(i)
-         vec(indvs) = sub%wi(i) * vec(indvs)
+      ! weight the vector at interface, for each right-hand side
+      do icol = 1,nrhs_use
+         off = (icol-1)*ndof
+         do i = 1,ndofi
+            indvs = sub%iivsvn(i)
+            vec(off+indvs) = sub%wi(i) * vec(off+indvs)
+         end do
       end do
 
 end subroutine
