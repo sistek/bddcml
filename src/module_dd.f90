@@ -1138,6 +1138,8 @@ subroutine dd_fix_constraints(suba,lsuba, comm_all, sub2proc,lsub2proc,indexsub,
       logical,parameter :: store_fixed_rows = .true.
       integer :: la_fixed
       integer :: nrhs_use, nfixv, icol, offbc, offfixv
+      integer::              lfixv_aux
+      real(kr),allocatable :: fixv_aux(:)
 
       ! find if any nonzero BC is present
       is_bc_present_loc = .false.
@@ -1175,13 +1177,23 @@ subroutine dd_fix_constraints(suba,lsuba, comm_all, sub2proc,lsub2proc,indexsub,
             ! already eliminated rows of the matrix, just recreate bc by
             ! multiplication of such matrix entries with prescribed values of solution
             if (suba(isub_loc)%is_bc_present) then
+               ! FIXV may be shared by all right-hand sides - expand it to NRHS blocks
+               lfixv_aux = suba(isub_loc)%lifix * nrhs_use
+               allocate(fixv_aux(lfixv_aux))
+               do icol = 1,nrhs_use
+                  offbc   = (icol-1)*suba(isub_loc)%lifix
+                  offfixv = (min(icol,nfixv)-1)*suba(isub_loc)%lifix
+                  fixv_aux(offbc+1:offbc+suba(isub_loc)%lifix) = &
+                     suba(isub_loc)%fixv(offfixv+1:offfixv+suba(isub_loc)%lifix)
+               end do
                call sm_vec_mult(suba(isub_loc)%matrixtype, suba(isub_loc)%nnza_fixed, &
                                 suba(isub_loc)%i_a_fixed_sparse, &
                                 suba(isub_loc)%j_a_fixed_sparse, &
                                 suba(isub_loc)%a_fixed_sparse, &
                                 suba(isub_loc)%la_fixed, &
-                                suba(isub_loc)%fixv,suba(isub_loc)%lfixv, &
+                                fixv_aux,lfixv_aux, &
                                 bc,lbc, ncol=nrhs_use)
+               deallocate(fixv_aux)
                ! flip sign
                bc = -bc
 
@@ -2528,11 +2540,12 @@ subroutine dd_load_eliminated_bc(sub, bc,lbc)
 
       ! load eliminated boundary conditions if they are present
       if (allocated(sub%bc)) then
-         ! just check the size
+         ! the size changes with the number of right-hand sides
          if (sub%lbc.ne.lbc) then
-            call error(routine_name,'Array size mismatch for subdomain ',sub%isub)
+            deallocate(sub%bc)
          end if
-      else
+      end if
+      if (.not.allocated(sub%bc)) then
          sub%lbc = lbc
          allocate(sub%bc(lbc))
       end if
@@ -3028,6 +3041,39 @@ subroutine dd_set_or_check_nrhs(sub, nrhs, caller_name)
 
 end subroutine
 
+!*****************************************************************
+subroutine dd_change_nrhs(sub, nrhs)
+!*****************************************************************
+! Switch the subdomain to a new number of right-hand sides. If NRHS differs
+! from the current value, all data stored per right-hand side are dropped
+! so that subsequent uploads may provide them in the new size.
+      implicit none
+
+      type(subdomain_type),intent(inout) :: sub
+      integer,intent(in) :: nrhs
+
+      if (nrhs .eq. sub%nrhs) return
+
+      sub%nrhs = nrhs
+
+      if (allocated(sub%rhs)) deallocate(sub%rhs)
+      sub%lrhs = 0
+      sub%is_rhs_loaded = .false.
+
+      if (allocated(sub%sol)) deallocate(sub%sol)
+      sub%lsol = 0
+      sub%is_solution_loaded = .false.
+
+      if (allocated(sub%g)) deallocate(sub%g)
+      sub%lg = 0
+      sub%is_reduced_rhs_loaded = .false.
+
+      if (allocated(sub%solo)) deallocate(sub%solo)
+      sub%lsolo = 0
+      sub%is_interior_solution_loaded = .false.
+
+end subroutine
+
 !***************************************************
 subroutine dd_upload_bc(sub, ifix,lifix, fixv,lfixv, nrhs)
 !***************************************************
@@ -3077,11 +3123,17 @@ subroutine dd_upload_bc(sub, ifix,lifix, fixv,lfixv, nrhs)
       if (import_bc) then
          ! check sizes
          if (sub%is_bc_loaded) then
-            if ( sub%lifix .ne. lifix .or.  sub%lfixv .ne. lfixv ) then
+            if ( sub%lifix .ne. lifix ) then
                call error( routine_name, 'Size mismatch for subdomain', sub%isub )
             end if
             if (any(sub%ifix .ne. ifix)) then
                call error( routine_name, 'Indices of fixed variables IFIX cannot be changed for subdomain', sub%isub )
+            end if
+            ! number of right-hand sides may have changed
+            if ( sub%lfixv .ne. lfixv ) then
+               deallocate(sub%fixv)
+               sub%lfixv = lfixv
+               allocate(sub%fixv(sub%lfixv))
             end if
          else
             sub%lifix = lifix
@@ -3138,16 +3190,15 @@ subroutine dd_upload_rhs(sub, rhs,lrhs, is_rhs_complete, nrhs)
       if (present(nrhs)) nrhs_use = nrhs
       call dd_set_or_check_nrhs(sub, nrhs_use, routine_name)
 
-      ! is array allocated?
+      ! is array allocated with the right size?
+      if (allocated(sub%rhs)) then
+         if (lrhs.ne.sub%lrhs) then
+            deallocate(sub%rhs)
+         end if
+      end if
       if (.not.allocated(sub%rhs)) then
-         ! if not, allocate it
          sub%lrhs = lrhs
          allocate(sub%rhs(lrhs))
-      else
-         ! if yes, check that it is allocated to correct dimension
-         if (lrhs.ne.sub%lrhs) then
-            call error(routine_name,'Dimension of subdomain RHS mismatch for subdomain:',sub%isub)
-         end if
       end if
       do i = 1,lrhs
          sub%rhs(i) = rhs(i)
@@ -3246,16 +3297,15 @@ subroutine dd_upload_solution(sub, sol,lsol, nrhs)
          call error(routine_name,'Array SOL dimension mismatch.')
       end if
 
-      ! is array allocated?
+      ! is array allocated with the right size?
+      if (allocated(sub%sol)) then
+         if (lsol.ne.sub%lsol) then
+            deallocate(sub%sol)
+         end if
+      end if
       if (.not.allocated(sub%sol)) then
-         ! if not, allocate it
          sub%lsol = lsol
          allocate(sub%sol(lsol))
-      else
-         ! if yes, check that it is allocated to correct dimension
-         if (lsol.ne.sub%lsol) then
-            call error(routine_name,'Dimension of subdomain SOL mismatch for subdomain:',sub%isub)
-         end if
       end if
       do i = 1,lsol
          sub%sol(i) = sol(i)
@@ -4386,7 +4436,8 @@ subroutine dd_prepare_schur(sub,comm_self,use_explicit_schurs)
       integer :: mumpsinfo
       integer :: iparallel
       logical :: remove_original
-      integer :: i, j
+      integer :: i, j, ia
+      integer,allocatable :: ind_interface(:)
 
       ! check the prerequisities
       if (.not.sub%is_interface_loaded) then
@@ -4414,38 +4465,57 @@ subroutine dd_prepare_schur(sub,comm_self,use_explicit_schurs)
          nnza  = sub%nnza
          la    = sub%la
 
-         ! Initialize MUMPS
-         call mumps_init(sub%mumps_subdomain_matrix,comm_self,sub%matrixtype)
-         ! Level of information from MUMPS
-         if (debug) then
-            mumpsinfo = 2
-         else
-            mumpsinfo = 0
-         end if
-         call mumps_set_info(sub%mumps_subdomain_matrix,mumpsinfo)
-
-         call mumps_load_triplet_centralized(sub%mumps_subdomain_matrix, ndof, nnza, &
-                                             sub%i_a_sparse, sub%j_a_sparse, sub%a_sparse, la)
-
          schur_size = ndofi
-         call mumps_set_schur(sub%mumps_subdomain_matrix, sub%iivsvn, schur_size)
-
          sub%lschur1 = schur_size
          sub%lschur2 = schur_size
          allocate(sub%schur(schur_size,schur_size))
 
-         lschur = schur_size*schur_size
+         if (sub%ndofo .gt. 0) then
+            ! Initialize MUMPS
+            call mumps_init(sub%mumps_subdomain_matrix,comm_self,sub%matrixtype)
+            ! Level of information from MUMPS
+            if (debug) then
+               mumpsinfo = 2
+            else
+               mumpsinfo = 0
+            end if
+            call mumps_set_info(sub%mumps_subdomain_matrix,mumpsinfo)
 
-         ! Associate Schur complement
-         call mumps_assoc_schur(sub%mumps_subdomain_matrix, sub%schur, &
-                                lschur, schur_size)
+            call mumps_load_triplet_centralized(sub%mumps_subdomain_matrix, ndof, nnza, &
+                                                sub%i_a_sparse, sub%j_a_sparse, sub%a_sparse, la)
 
-         ! Analyze matrix
-         iparallel = 1 ! force serial analysis
-         call mumps_analyze(sub%mumps_subdomain_matrix,iparallel) 
+            call mumps_set_schur(sub%mumps_subdomain_matrix, sub%iivsvn, schur_size)
 
-         ! Factorize matrix 
-         call mumps_factorize(sub%mumps_subdomain_matrix) 
+            lschur = schur_size*schur_size
+
+            ! Associate Schur complement
+            call mumps_assoc_schur(sub%mumps_subdomain_matrix, sub%schur, &
+                                   lschur, schur_size)
+
+            ! Analyze matrix
+            iparallel = 1 ! force serial analysis
+            call mumps_analyze(sub%mumps_subdomain_matrix,iparallel) 
+
+            ! Factorize matrix 
+            call mumps_factorize(sub%mumps_subdomain_matrix) 
+         else
+            ! MUMPS does not accept a Schur complement as large as the matrix. Without
+            ! interior unknowns, the Schur complement is the matrix itself.
+            allocate(ind_interface(ndof))
+            do i = 1,ndofi
+               ind_interface(sub%iivsvn(i)) = i
+            end do
+            sub%schur = 0._kr
+            do ia = 1,nnza
+               i = ind_interface(sub%i_a_sparse(ia))
+               j = ind_interface(sub%j_a_sparse(ia))
+               sub%schur(i,j) = sub%schur(i,j) + sub%a_sparse(ia)
+               if (sub%istorage.eq.2 .and. i.ne.j) then
+                  sub%schur(j,i) = sub%schur(j,i) + sub%a_sparse(ia)
+               end if
+            end do
+            deallocate(ind_interface)
+         end if
 
          sub%is_explicit_schur_prepared = .true.
 
@@ -6340,7 +6410,7 @@ subroutine dd_phisi_apply(sub, vec1,lvec1, vec2,lvec2, ncol)
       ! checking done, perform multiply by BLAS, one column at a time
       do icol = 1,ncol_use
          call densela_gemv(DENSELA_LAPACK, 'N', sub%lphisi1, sub%lphisi2, 1._kr, sub%phisi, max(1,sub%lphisi1), &
-                           vec1((icol-1)*sub%lphisi2+1), 1, 1._kr, vec2((icol-1)*sub%lphisi1+1), 1)
+                           vec1((icol-1)*sub%lphisi2+1:), 1, 1._kr, vec2((icol-1)*sub%lphisi1+1:), 1)
       end do
 end subroutine
 
@@ -6389,7 +6459,7 @@ subroutine dd_phis_apply(sub, vec1,lvec1, vec2,lvec2, ncol)
       ! checking done, perform multiply by BLAS, one column at a time
       do icol = 1,ncol_use
          call densela_gemv(DENSELA_LAPACK, 'N', sub%lphis1, sub%lphis2, 1._kr, sub%phis, max(1,sub%lphis1), &
-                           vec1((icol-1)*sub%lphis2+1), 1, 1._kr, vec2((icol-1)*sub%lphis1+1), 1)
+                           vec1((icol-1)*sub%lphis2+1:), 1, 1._kr, vec2((icol-1)*sub%lphis1+1:), 1)
       end do
 end subroutine
 
@@ -6452,14 +6522,14 @@ subroutine dd_phisi_dual_apply(sub, vec1,lvec1, vec2,lvec2, ncol)
          l2 = sub%lphisi2
          do icol = 1,ncol_use
             call densela_gemv(DENSELA_LAPACK, 'T', sub%lphisi1, sub%lphisi2, 1._kr, &
-                              sub%phisi, max(1, sub%lphisi1), vec1((icol-1)*l1+1), 1, 1._kr, vec2((icol-1)*l2+1), 1)
+                              sub%phisi, max(1, sub%lphisi1), vec1((icol-1)*l1+1:), 1, 1._kr, vec2((icol-1)*l2+1:), 1)
          end do
       else
          l1 = sub%lphisi_dual1
          l2 = sub%lphisi_dual2
          do icol = 1,ncol_use
             call densela_gemv(DENSELA_LAPACK, 'T', sub%lphisi_dual1, sub%lphisi_dual2, 1._kr, &
-                              sub%phisi_dual, max(1, sub%lphisi_dual1), vec1((icol-1)*l1+1), 1, 1._kr, vec2((icol-1)*l2+1), 1)
+                              sub%phisi_dual, max(1, sub%lphisi_dual1), vec1((icol-1)*l1+1:), 1, 1._kr, vec2((icol-1)*l2+1:), 1)
          end do
       end if
 
@@ -6853,6 +6923,8 @@ subroutine dd_multiply_by_schur(sub,x,lx,y,ly,ncol)
          ! densela_gemm wrapper exists yet, so loop over columns for now -
          ! this path is not the batched hot path the multi-RHS feature targets)
          do j = 1,ncol
+            ! nothing to do for empty interface
+            if (sub%lschur1 == 0) exit
             if      (sub%istorage == 2) then
                if (sub%use_gpus) then
                   call densela_symv_matrix_on_gpu(sub%densela_lib, 'U', sub%lschur1, 1._kr, sub%dschur, sub%lschur1, &
@@ -7118,7 +7190,12 @@ subroutine dd_resolve_interior(sub,x,lx,y,ly)
 
       if (sub%is_explicit_schur_prepared) then
          ! get the expanded solution from MUMPS
-         call mumps_get_expanded_solution(sub%mumps_subdomain_matrix, nrhs_use, x,lx, y,ly)
+         if (sub%ndofo .gt. 0) then
+            call mumps_get_expanded_solution(sub%mumps_subdomain_matrix, nrhs_use, x,lx, y,ly)
+         else
+            y = 0._kr
+            call dd_map_subi_to_sub(sub, x,lx, y,ly, nrhs_use)
+         end if
       else
          if (.not. (sub%is_blocked)) then
             write(*,*) 'DD_RESOLVE_INTERIOR: Matrix is not in blocked format. Call routine to do this.'
@@ -7473,6 +7550,13 @@ subroutine dd_prepare_reduced_rhs(sub,rhs,lrhs, solo,lsolo, g,lg, nrhs)
 
       if (sub%is_explicit_schur_prepared) then
          ! for now, do not return the interior solution
+
+         if (ndofo .eq. 0) then
+            ! no interior unknowns, just restrict the right-hand side to the interface
+            g = 0._kr
+            call dd_map_sub_to_subi(sub, rhs,lrhs, g,lg, nrhs_use)
+            return
+         end if
 
          allocate(rhs_aux(lrhs))
          rhs_aux = rhs

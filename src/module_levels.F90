@@ -877,6 +877,11 @@ subroutine levels_change_subdomain_data(isub, &
          call error( routine_name, 'It appears that mesh is not loaded for subdomain', isub )
       end if
 
+      ! the number of right-hand sides may differ from the previous call
+      if (present(nrhs)) then
+         call dd_change_nrhs(levels(iactive_level)%subdomains(isub_loc), nrhs)
+      end if
+
       ! set new boundary conditions
       call dd_upload_bc(levels(iactive_level)%subdomains(isub_loc), ifix,lifix, fixv,lfixv, nrhs)
 
@@ -4106,6 +4111,7 @@ subroutine levels_corsub_standard_level(ilevel)
          call dd_map_glob_to_sub(levels(ilevel)%subdomains(isub_loc), res,lres, ress,lress, nrhs_use)
 
          ! upload residual on subdomain to DD structure as RHS
+         call dd_change_nrhs(levels(ilevel)%subdomains(isub_loc), nrhs_use)
          call dd_upload_rhs(levels(ilevel)%subdomains(isub_loc), ress,lress, .true., nrhs_use)
          deallocate(ress)
       end do
