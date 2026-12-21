@@ -151,7 +151,7 @@ subroutine bddcml_upload_subdomain_data_c(nelem, nnod, ndof, ndim, meshdim, &
                                           isngn,lisngn, isvgvn,lisvgvn, isegn,lisegn, &
                                           xyz,lxyz1,lxyz2, &
                                           ifix,lifix, fixv,lfixv, &
-                                          rhs,lrhs, is_rhs_complete_int, &
+                                          rhs,lrhs, nrhs, is_rhs_complete_int, &
                                           sol,lsol, &
                                           matrixtype, i_sparse, j_sparse, a_sparse, la, is_assembled_int,&
                                           user_constraints,luser_constraints1,luser_constraints2,&
@@ -225,6 +225,8 @@ subroutine bddcml_upload_subdomain_data_c(nelem, nnod, ndof, ndim, meshdim, &
       ! LOCAL Right-Hand Side (where nodes of subdomains coincide, values are repeated)
       integer(c_integer_type), intent(in):: lrhs
       real(c_real_type), intent(in):: rhs(lrhs)
+      ! number of right-hand sides stacked in RHS/SOL/FIXV
+      integer(c_integer_type), intent(in):: nrhs
 
       ! LOCAL initial SOLution - initial approximation for iterative method
       integer(c_integer_type), intent(in):: lsol
@@ -293,7 +295,7 @@ subroutine bddcml_upload_subdomain_data_c(nelem, nnod, ndof, ndim, meshdim, &
                                         isngn,lisngn, isvgvn,lisvgvn, isegn,lisegn, &
                                         xyz,lxyz1,lxyz2, &
                                         ifix,lifix, fixv,lfixv, &
-                                        rhs,lrhs, 1, is_rhs_complete_int, &
+                                        rhs,lrhs, nrhs, is_rhs_complete_int, &
                                         sol,lsol, &
                                         matrixtype, i_sparse, j_sparse, a_sparse, la, is_assembled_int,&
                                         user_constraints,luser_constraints1,luser_constraints2,&
@@ -411,7 +413,7 @@ subroutine bddcml_solve_c(comm_all,method,tol,maxit,ndecrmax, &
 end subroutine
 
 !**************************************************************
-subroutine bddcml_download_local_solution_c(isub, sols,lsols) &
+subroutine bddcml_download_local_solution_c(isub, sols,lsols, nrhs) &
            bind(c)
 !**************************************************************
 ! Subroutine for getting local solution,
@@ -424,7 +426,10 @@ subroutine bddcml_download_local_solution_c(isub, sols,lsols) &
       integer(c_integer_type), intent(in)::  lsols
       real(c_real_type), intent(out):: sols(lsols)
 
-      call bddcml_download_local_solution(isub, sols,lsols)
+      ! number of right-hand sides stacked in SOLS
+      integer(c_integer_type), intent(in)::  nrhs
+
+      call bddcml_download_local_solution(isub, sols,lsols, nrhs)
 end subroutine
 
 !********************************************************
@@ -496,7 +501,7 @@ end subroutine
 !***********************************************************************
 subroutine bddcml_change_subdomain_data_c(isub, &
                                           ifix,lifix, fixv,lfixv, &
-                                          rhs,lrhs, is_rhs_complete_int, &
+                                          rhs,lrhs, nrhs, is_rhs_complete_int, &
                                           sol,lsol) &
            bind(c)
 !***********************************************************************
@@ -517,6 +522,8 @@ subroutine bddcml_change_subdomain_data_c(isub, &
       ! LOCAL Right-Hand Side (where nodes of subdomains coincide, values are repeated)
       integer(c_integer_type), intent(in):: lrhs
       real(c_real_type), intent(in):: rhs(lrhs)
+      ! number of right-hand sides stacked in RHS/SOL/FIXV
+      integer(c_integer_type), intent(in):: nrhs
 
       ! LOCAL initial SOLution - initial approximation for iterative method
       integer(c_integer_type), intent(in):: lsol
@@ -529,7 +536,7 @@ subroutine bddcml_change_subdomain_data_c(isub, &
                                                   !      contained in several subdomains - weights will be applied
       call bddcml_change_subdomain_data(isub, &
                                         ifix,lifix, fixv,lfixv, &
-                                        rhs,lrhs, 1, is_rhs_complete_int, &
+                                        rhs,lrhs, nrhs, is_rhs_complete_int, &
                                         sol,lsol)
 end subroutine
 
